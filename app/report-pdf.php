@@ -87,6 +87,10 @@ final class ReportPdf
         $formats = $section['formats'] ?? [];
         $title = $section['title'];
         $summary = $title === tx('汇总', 'Summary');
+        $right = $summary ? [1 => true] : [];
+        foreach ($formats as $column => $format) {
+            if (in_array($format, ['int', 'decimal', 'usd', 'rmb'], true)) $right[$column] = true;
+        }
         $size = count($headers) > 10 ? 8 : 9;
         $leading = $size + 4;
         $widths = $this->columnWidths($headers, $rows, $formats, $size);
@@ -112,7 +116,7 @@ final class ReportPdf
             $this->newPage();
             $this->sectionHeading($title);
         }
-        $this->row($headerCells, $widths, $size, $leading, 0, $headerCount, '0.91 0.94 0.98', true);
+        $this->row($headerCells, $widths, $size, $leading, 0, $headerCount, '0.91 0.94 0.98', true, $right);
 
         if (!$rows) {
             $empty = [[$this->clean(tx('本期无记录', 'No records in this period'))]];
@@ -120,7 +124,6 @@ final class ReportPdf
         }
         foreach ($rows as $index => $row) {
             $values = [];
-            $right = [];
             foreach ($headers as $column => $_) {
                 $value = $row[$column] ?? null;
                 $format = $formats[$column] ?? '';
@@ -128,7 +131,6 @@ final class ReportPdf
                     $format = 'decimal';
                 }
                 $values[] = $this->format($value, $format);
-                if (is_int($value) || is_float($value)) $right[$column] = true;
             }
             $cells = $this->cells($values, $widths, $size);
             $lineCount = max(array_map('count', $cells));
@@ -139,7 +141,7 @@ final class ReportPdf
                 if ($available < 1 || ($offset === 0 && $lineCount > $available && $lineCount <= 5)) {
                     $this->newPage();
                     $this->sectionHeading($title);
-                    $this->row($headerCells, $widths, $size, $leading, 0, $headerCount, '0.91 0.94 0.98', true);
+                    $this->row($headerCells, $widths, $size, $leading, 0, $headerCount, '0.91 0.94 0.98', true, $right);
                     $available = max(1, (int)floor(($this->y - self::BOTTOM - 10) / $leading));
                 }
                 $shown = min($available, $lineCount - $offset);
@@ -208,7 +210,7 @@ final class ReportPdf
             $width = $widths[$column];
             foreach (array_slice($cell, $offset, $lines) as $lineNumber => $line) {
                 $alignRight = isset($right[$column]);
-                $textX = $alignRight ? $x + $width - 6 - $this->width($line, $size) : $x + 6;
+                $textX = $alignRight ? $x + $width - 6 - $this->width($line, $size, $header) : $x + 6;
                 $this->text($line, $textX, $this->y - 5 - $size - $lineNumber * $leading, $size, $header ? self::BLUE : self::INK, $header);
             }
             $x += $width;
