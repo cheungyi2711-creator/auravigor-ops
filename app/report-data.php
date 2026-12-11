@@ -87,23 +87,43 @@ function report_sales(string $code, string $period, DateTimeImmutable $start, Da
     $filters = $volume ? $accountScope : $recordScope;
     $monthlyNote = tx('月度录入只计入月报，不能按周拆分。','Monthly entries are counted in monthly reports only.');
     $query = $volume
-        ? "SELECT a.name account,p.name product,p.sku,r.units,r.notes FROM op_sales r
+        ? "SELECT a.name account,p.name product,p.sku,r.units,r.amount_cents,r.notes FROM op_sales r
              JOIN op_products p ON p.id=r.product_id JOIN op_accounts a ON a.id=p.account_id WHERE $filters"
         : "SELECT COALESCE(a.name,?) account,r.day,r.period,r.amount_cents,r.notes FROM op_channel_sales r
              LEFT JOIN op_accounts a ON a.id=r.account_id WHERE $filters";
     $bindings = $volume ? $params : [$shared,...$params];
-    $rows = rec_all($query.' AND r.day>=? AND r.day<?'.($period === 'week' ? " AND r.period='day'" : '').
-        ' ORDER BY r.day,a.name,r.id',[...$bindings,$start->format('Y-m-d'),$end->format('Y-m-d')]);
+    $from = $start->format('Y-m-d');
+    $until = $end->format('Y-m-d');
+    $bounds = [...$bindings,$from,$until];
+    $periodFilter = '';
+    if ($period === 'week') {
+        $periodFilter = $volume ? " AND (r.period='day' OR (r.period='week' AND r.day=?))" : " AND r.period='day'";
+        if ($volume) $bounds[] = $from;
+    } elseif ($volume) {
+        $periodFilter = " AND (r.period<>'week' OR date(r.day,'+6 days')<?)";
+        $bounds[] = $until;
+    }
+    $rows = rec_all($query.' AND r.day>=? AND r.day<?'.$periodFilter.' ORDER BY r.day,a.name,r.id',$bounds);
     $scopeHeader = tx('店铺 / 网站','Store / site');
+    $amountHeader = tx('销售额（USD）','Revenue (USD)');
     $headers = $volume
-        ? [$scopeHeader,tx('商品','Product'),'SKU',tx('销量（件）','Units sold'),tx('备注','Notes')]
-        : [$scopeHeader,tx('记录日期','Record date'),tx('粒度','Frequency'),tx('销售额（USD）','Revenue (USD)'),tx('备注','Notes')];
-    $formats = $volume ? [3=>'int'] : [1=>'date',3=>'usd'];
+        ? [$scopeHeader,tx('商品','Product'),'SKU',tx('销量（件）','Units sold'),$amountHeader,tx('备注','Notes')]
+        : [$scopeHeader,tx('记录日期','Record date'),tx('粒度','Frequency'),$amountHeader,tx('备注','Notes')];
+    $formats = $volume ? [3=>'int',4=>'usd'] : [1=>'date',3=>'usd'];
     $title = $volume ? tx('商品销量明细','Product sales') : tx('销售额明细','Sales revenue');
-    $summary[] = $volume
-        ? [tx('店铺销量','Store units sold'),report_sum($rows,'units'),tx('件','units')]
-        : [tx('本期销售额','Revenue in period'),report_sum($rows,'amount_cents')/100,'USD'];
-    $sections[] = report_section($title,$headers,report_sale_values($rows),$formats,$period === 'week' ? $monthlyNote : '');
+    $note = $period === 'week' ? $monthlyNote : '';
+    if ($volume) {
+        $summary[] = [tx('店铺销量','Store units sold'),report_sum($rows,'units'),tx('件','units')];
+        $recordedAmounts = array_filter(array_column($rows,'amount_cents'),static fn($amount) => $amount !== null);
+        $summary[] = [tx('店铺销售额','Store revenue'),$recordedAmounts ? array_sum($recordedAmounts)/100 : null,'USD'];
+        if ($period === 'month') {
+            $note = tx('跨月周的销量和金额不计入本月汇总。','Weekly sales spanning two months are excluded from the monthly totals.');
+        }
+        $note .= ' '.tx('销售额只汇总已录入的金额。','Revenue totals include recorded amounts only.');
+    } else {
+        $summary[] = [tx('本期销售额','Revenue in period'),report_sum($rows,'amount_cents')/100,'USD'];
+    }
+    $sections[] = report_section($title,$headers,report_sale_values($rows),$formats,$note);
     if ($period === 'week') {
         $monthly = rec_all($query." AND r.period='month' AND r.day>=? AND r.day<? ORDER BY r.day,a.name,r.id",
             [...$bindings,$start->modify('first day of this month')->format('Y-m-d'),$end->format('Y-m-d')]);
@@ -116,10 +136,8 @@ function report_sales(string $code, string $period, DateTimeImmutable $start, Da
 function report_sale_values(array $rows): array
 {
     foreach ($rows as &$row) {
-        if (isset($row['amount_cents'])) {
-            $row['period'] = $row['period'] === 'month' ? tx('按月','Monthly') : tx('按日','Daily');
-            $row['amount_cents'] /= 100;
-        }
+        if (isset($row['period'])) $row['period'] = $row['period'] === 'month' ? tx('按月','Monthly') : tx('按日','Daily');
+        if (isset($row['amount_cents'])) $row['amount_cents'] /= 100;
     }
     unset($row);
     return $rows;

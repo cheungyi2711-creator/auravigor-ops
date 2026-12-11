@@ -194,6 +194,17 @@ function rec_scope(string $page): array
 function rec_scoped_def(string $page,array $scope): ?array
 {
     $def=rec_defs()[$page]??null;
+    if ($page==='sales' && $scope['account'] &&
+        rec_scalar("SELECT 1 FROM op_channels WHERE id=? AND code='tiktok'",[$scope['channel']])) {
+        $frequency=$def['fields']['period']['choices'];
+        $def['fields']['period']['choices']=['day'=>$frequency['day'],'week'=>tx('按周','Weekly'),'month'=>$frequency['month']];
+        $notes=$def['fields']['notes'];
+        unset($def['fields']['notes']);
+        $def['fields']['amount_cents']=['label'=>tx('销售额（USD）','Sales revenue (USD)'),'type'=>'money','required'=>false];
+        $def['fields']['notes']=$notes;
+        $def['cols']=['day','period','product_id','units','amount_cents','notes'];
+        return $def;
+    }
     if ($page!=='orders' || !$scope['account'] ||
         !rec_scalar("SELECT 1 FROM op_channels WHERE id=? AND code IN ('tiktok','amazon')",[$scope['channel']])) return $def;
 
@@ -463,16 +474,29 @@ function records_post(string $page): void
                 $label=$page==='channels' ? rec_channel_name($source['name'],$source['code']) : rec_warehouse_name($source['name']);
                 if ($row['name']===$label) $row['name']=$source['name'];
             }
-            if (in_array($storage,['sales','channel_sales'],true)) {
+            if ($storage==='sales') {
+                if (array_key_exists('amount_cents',$row) && !array_key_exists('amount_cents',$_POST)) {
+                    $row['amount_cents']=$source['amount_cents']??null;
+                }
+                if ($row['period']!=='day') $row['day']=rec_plan_start($row['period'],$row['day']);
+                $duration=match ($row['period']) {'week'=>'+7 days','month'=>'+1 month',default=>'+1 day'};
+                $until=(new DateTimeImmutable($row['day']))->modify($duration)->format('Y-m-d');
+                if (rec_scalar("SELECT 1 FROM op_sales WHERE product_id=? AND id<>? AND period<>?
+                    AND CASE WHEN period='month' THEN date(day,'start of month') ELSE day END<?
+                    AND CASE period WHEN 'week' THEN date(day,'+7 days') WHEN 'month' THEN date(day,'start of month','+1 month')
+                        ELSE date(day,'+1 day') END>? LIMIT 1",
+                    [$row['product_id'],$id,$row['period'],$until,$row['day']])) {
+                    throw new DomainException(tx('该商品已有不同粒度且日期重叠的销量记录。请先调整已有记录。',
+                        'This product has an overlapping sales record at another frequency. Adjust the existing record first.'));
+                }
+            } elseif ($storage==='channel_sales') {
                 $month = substr($row['day'],0,7).'-01';
                 if ($row['period']==='month') $row['day']=$month;
-                $group=$storage==='sales' ? 'product_id=?' : 'channel_id=? AND account_id IS ?';
-                $groupParams=$storage==='sales' ? [$row['product_id']] : [$row['channel_id'],$row['account_id']];
-                if (rec_scalar("SELECT 1 FROM $table WHERE $group AND id<>? AND day>=? AND day<date(?,'+1 month') AND period<>? LIMIT 1",
-                    [...$groupParams,$id,$month,$month,$row['period']])) {
-                    throw new DomainException($storage==='sales'
-                        ? tx('此商品本月已有其他粒度的销量。请修正已有记录，或先删除重叠记录再改用整月或按日录入。','This product already has sales at another frequency for this month. Edit the existing entries or remove the overlap before switching frequency.')
-                        : tx('本月已有其他粒度的销售额。请先调整重叠记录再更换统计粒度。','This month already has revenue at another frequency. Resolve the overlapping records before switching frequency.'));
+                if (rec_scalar("SELECT 1 FROM op_channel_sales WHERE channel_id=? AND account_id IS ? AND id<>? AND day>=?
+                    AND day<date(?,'+1 month') AND period<>? LIMIT 1",
+                    [$row['channel_id'],$row['account_id'],$id,$month,$month,$row['period']])) {
+                    throw new DomainException(tx('本月已有其他粒度的销售额。请先调整重叠记录再更换统计粒度。',
+                        'This month already has revenue at another frequency. Resolve the overlapping records before switching frequency.'));
                 }
             }
             if ($page==='accounts' && $action==='edit' && $source['kind']==='shop' &&

@@ -7,7 +7,7 @@ function records_init(): void
     if ($ready) return;
     $db = db();
     $db->exec('PRAGMA foreign_keys=ON');
-    if ((int)$db->query('PRAGMA user_version')->fetchColumn() >= 6) {
+    if ((int)$db->query('PRAGMA user_version')->fetchColumn() >= 7) {
         $ready = true;
         return;
     }
@@ -205,6 +205,11 @@ SQL);
             }
             $db->exec('PRAGMA user_version=6');
         }
+        if ((int)$db->query('PRAGMA user_version')->fetchColumn() < 7) {
+            $db->exec("ALTER TABLE op_sales ADD COLUMN amount_cents INTEGER
+                CHECK (amount_cents IS NULL OR (typeof(amount_cents)='integer' AND amount_cents>=0));
+                PRAGMA user_version=7;");
+        }
         $db->exec('COMMIT');
         $ready = true;
     } catch (Throwable $e) {
@@ -286,7 +291,8 @@ function rec_tiktok_metrics(int $accountId): array
     records_init();
     $month=rec_month_bounds();
     return [
-        'sales_units'=>(int)rec_scalar('SELECT COALESCE(SUM(s.units),0) FROM op_sales s JOIN op_products p ON p.id=s.product_id WHERE p.account_id=? AND s.day>=? AND s.day<?',[$accountId,...$month]),
+        'sales_units'=>(int)rec_scalar("SELECT COALESCE(SUM(s.units),0) FROM op_sales s JOIN op_products p ON p.id=s.product_id
+            WHERE p.account_id=? AND s.day>=? AND s.day<? AND (s.period<>'week' OR date(s.day,'+6 days')<?)",[$accountId,...$month,$month[1]]),
         'ad_cents'=>(int)rec_scalar('SELECT COALESCE(SUM(amount_cents),0) FROM op_ads WHERE account_id=? AND day>=? AND day<?',[$accountId,...$month]),
         'videos'=>(int)rec_scalar('SELECT COALESCE(SUM(videos),0) FROM op_outreach WHERE account_id=? AND day>=? AND day<?',[$accountId,...$month])
             + creator_recovered_videos($accountId,$month),

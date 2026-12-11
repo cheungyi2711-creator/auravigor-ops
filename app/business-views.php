@@ -30,6 +30,9 @@ function rec_display(string $page,string $key,array $row,array $def): string
     }
     if ($key==='start_date' && $page==='plans') return rec_plan_range($row['period'],$v);
     if ($key==='day' && ($row['period']??null)==='month') return substr($v,0,7);
+    if ($key==='day' && $page==='sales' && $row['period']==='week') {
+        return $v.'–'.(new DateTimeImmutable($v))->modify('+6 days')->format('Y-m-d');
+    }
     return (string)$v;
 }
 
@@ -88,7 +91,8 @@ function rec_summary(string $page, string $where,array $params,string $from,bool
         $s=rec_one("SELECT COALESCE(SUM(r.on_hand),0) stock,COALESCE(SUM(r.in_transit),0) transit,COALESCE(SUM(r.planned),0) planned FROM $from $where",$params);
         $cells=[tx('在库总数','On hand')=>$s['stock'],tx('在途总数','In transit')=>$s['transit'],tx('待备货数','Planned stock')=>$s['planned']];
     } elseif ($page==='sales' && isset($_GET['account'])) {
-        $n=rec_scalar("SELECT COALESCE(SUM(r.units),0) FROM $from $where $and r.day>=? AND r.day<?",[...$params,...$month]);
+        $n=rec_scalar("SELECT COALESCE(SUM(r.units),0) FROM $from $where $and r.day>=? AND r.day<?
+            AND (r.period<>'week' OR date(r.day,'+6 days')<?)",[...$params,...$month,$month[1]]);
         $cells=[tx('本月销量（件）','Units sold this month')=>$n];
     } elseif ($page==='channel_sales') {
         $n=rec_scalar("SELECT COALESCE(SUM(r.amount_cents),0) FROM $from $where $and r.day>=? AND r.day<?",[...$params,...$month]);
@@ -219,13 +223,18 @@ function rec_form(string $page,array $def,array $query,int $edit,string $storage
     if ($storage==='sales') {
         $products=rec_rel_options('product',$query);
         if (!$products) {
-            echo '<div class="record-empty"><p>'.h(tx('请先添加店铺商品，随后即可录入每日或每月销量。','Add a store product before recording daily or monthly sales.')).'</p>'.rec_link('products',tx('添加店铺商品','Add a store product'),$query+['mode'=>'new'],'record-button').'</div></section>';
+            echo '<div class="record-empty"><p>'.h(tx('请先添加店铺商品，随后即可录入销量。','Add a store product before recording sales.')).'</p>'.rec_link('products',tx('添加店铺商品','Add a store product'),$query+['mode'=>'new'],'record-button').'</div></section>';
             return;
         }
     }
-    if (in_array($storage,['sales','channel_sales'],true)) echo '<p class="record-hint">'.h($storage==='sales'
-        ? tx('月报可选当月任意一天。同一商品同月使用一种统计粒度。','For monthly totals, select any date in the month. Use one reporting frequency per product per month.')
-        : tx('月报可选当月任意一天。同一归属同月使用一种统计粒度。','For monthly totals, select any date in the month. Use one reporting frequency per store or business area per month.')).'</p>';
+    if (in_array($storage,['sales','channel_sales'],true)) {
+        $hint=match (true) {
+            $storage==='channel_sales' => tx('月报可选当月任意一天。同一归属同月使用一种统计粒度。','For monthly totals, select any date in the month. Use one reporting frequency per store or business area per month.'),
+            isset($def['fields']['amount_cents']) => tx('按周或按月录入时，可选周期内任意一天。周按周一至周日计算。同一商品的记录期间不能重叠。','For weekly or monthly totals, select any date in the period. Weeks run Monday through Sunday. Use non-overlapping sales periods for each product.'),
+            default => tx('月报可选当月任意一天。同一商品同月使用一种统计粒度。','For monthly totals, select any date in the month. Use one reporting frequency per product per month.'),
+        };
+        echo '<p class="record-hint">'.h($hint).'</p>';
+    }
     if ($page==='plans') echo '<p class="record-hint">'.h($edit
         ? tx('完成时可填备注，未完成时可填原因。','Add completion notes or a reason if the plan is unfinished.')
         : tx('新计划默认进行中。周计划按周一至周五显示。','New plans start in progress. Weekly plans display Monday to Friday.')).'</p>';
