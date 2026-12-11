@@ -1,0 +1,16 @@
+/private/
+/.work/
+/deliverables/
+/.env
+/.env.*
+
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.pem
+*.key
+*.p12
+*.pfx
