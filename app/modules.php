@@ -525,6 +525,7 @@ function records_post(string $page): void
         unset($query['legacy']);
         $query['account']=$row['account_id'];
     }
+    if ($page==='outreach' && $scope['account'] && ($_GET['mode']??'')==='history') $query['mode']='history';
     header('Location: '.rec_url($page,$query+['saved'=>$action]),true,303);
     exit;
 }

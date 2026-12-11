@@ -26,9 +26,15 @@ function warehouse_hub_page(): void
         <a class="btn btn-primary" href="<?=h(rec_url('warehouses',['mode'=>'new']))?>"><?=icon('plus',16)?><?=tx('新增海外仓','Add warehouse')?></a>
       </div>
       <div class="workspace-grid">
-        <?php foreach ($warehouses as $warehouse) {
-            workspace_card('inventory',['warehouse'=>(int)$warehouse['id']],rec_warehouse_name($warehouse['name']),'warehouse',$warehouse['notes']);
-        } ?>
+        <?php foreach ($warehouses as $warehouse): $id=(int)$warehouse['id']; ?>
+          <div>
+            <?php workspace_card('inventory',['warehouse'=>$id],rec_warehouse_name($warehouse['name']),'warehouse',$warehouse['notes']); ?>
+            <div class="row-actions form-actions">
+              <?=rec_link('warehouses',tx('编辑','Edit'),['edit'=>$id])?>
+              <?=rec_link('warehouses',tx('删除','Delete'),['remove'=>$id])?>
+            </div>
+          </div>
+        <?php endforeach; ?>
       </div>
       <?php if (!$warehouses): ?>
         <div class="record-empty"><?=tx('还没有海外仓。','No warehouses yet.')?></div>
@@ -122,17 +128,21 @@ function shipments_page(): void
     warehouse_init();
     $query = shipments_filters();
     $edit = rec_unsigned($_GET['edit']??'');
+    $remove = rec_unsigned($_GET['remove']??'');
     $view = rec_unsigned($_GET['view']??'');
     $arrive = rec_unsigned($_GET['arrive']??'');
-    $id = $edit ?: ($arrive ?: $view);
+    $id = $remove ?: $edit ?: $arrive ?: $view;
     if ($id) {
         $shipment = shipments_find($id);
-        if (!$shipment) {
+        if (!$shipment || (isset($query['warehouse']) && (int)$shipment['warehouse_id']!==$query['warehouse'])) {
             http_response_code(404);
             echo '<div class="record-empty">'.h(tx('这张订单已不存在。','This shipment no longer exists.')).'</div>';
             return;
         }
-        if ($edit && $shipment['arrived_at']===null) shipments_form($query,$shipment);
+        if ($shipment['arrived_at']!==null) $query['status']='received';
+        else unset($query['status']);
+        if ($remove) shipments_confirm_delete($query,$shipment);
+        elseif ($edit) shipments_form($query,$shipment);
         else shipments_detail($query,$shipment,(bool)$arrive);
     } elseif (($_GET['mode']??'')==='new') {
         shipments_form($query,[]);
@@ -162,6 +172,9 @@ function shipments_list(array $query): void
         WHERE $where ORDER BY s.day DESC,s.id DESC LIMIT 25 OFFSET $offset",$params);
     $warehouseQuery = array_intersect_key($query,['warehouse'=>true]);
     ?>
+    <?php if (($_GET['saved']??null)==='deleted'): ?>
+      <div class="record-notice" role="status"><?=tx('订单已删除。','Shipment deleted.')?></div>
+    <?php endif; ?>
     <nav class="record-tabs" aria-label="<?=tx('物流状态','Shipment status')?>">
       <?=rec_link('shipments',tx('在途','In transit'),$warehouseQuery,$received?'':'active')?>
       <?=rec_link('shipments',tx('已入库','Received'),$warehouseQuery+['status'=>'received'],$received?'active':'')?>
@@ -204,6 +217,8 @@ function shipments_list(array $query): void
             <td><div class="row-actions">
               <?=rec_link('shipments',tx('查看详情','Details'),$query+['view'=>(int)$row['id']])?>
               <?php if (!$received) echo rec_link('shipments',tx('确认到仓','Confirm arrival'),$query+['arrive'=>(int)$row['id']]); ?>
+              <?=rec_link('shipments',tx('编辑','Edit'),$query+['edit'=>(int)$row['id']])?>
+              <?=rec_link('shipments',tx('删除','Delete'),$query+['remove'=>(int)$row['id']])?>
             </div></td>
           </tr>
         <?php endforeach; ?>
@@ -252,7 +267,7 @@ function shipments_form(array $query,array $shipment): void
             <input type="hidden" name="request_key" value="<?=h($key)?>">
           <?php endif; ?>
           <div class="section-title">
-            <h2><?= $id ? tx('编辑在途订单','Edit shipment') : tx('新增在途订单','New shipment') ?></h2>
+            <h2><?= $id ? tx('编辑订单','Edit shipment') : tx('新增在途订单','New shipment') ?></h2>
             <button type="submit" name="shipment_action" value="<?=$id?'edit':'add'?>" class="record-button"><?=tx('保存','Save')?></button>
           </div>
           <div class="field-grid">
@@ -269,6 +284,11 @@ function shipments_form(array $query,array $shipment): void
             <label class="field"><?=shipments_freight_label()?>
               <input name="total_cents" type="number" inputmode="decimal" min="0" max="9999999.99" step="0.01" required value="<?=h($value('total_cents',isset($shipment['total_cents'])?number_format($shipment['total_cents']/100,2,'.',''):''))?>">
             </label>
+            <?php if (isset($shipment['arrived_at'])): ?>
+              <label class="field"><?=tx('入库日期','Received date')?>
+                <input name="received_day" type="date" min="1900-01-01" max="2199-12-31" required value="<?=h($value('received_day',substr($shipment['arrived_at'],0,10)))?>">
+              </label>
+            <?php endif; ?>
           </div>
           <section class="shipment-items">
             <div class="section-title"><h2><?=tx('商品明细','Products')?></h2></div>
@@ -331,19 +351,44 @@ function shipments_detail(array $query,array $shipment,bool $confirm): void
       </table></div>
       <div class="row-actions form-actions">
         <?php if ($confirm && !$received): ?>
-          <form method="post" action="<?=h(rec_url('shipments',$query+['arrive'=>$id]))?>">
+          <form class="record-form" method="post" action="<?=h(rec_url('shipments',$query+['arrive'=>$id]))?>">
             <?=csrf_field()?><input type="hidden" name="rid" value="<?=h($id)?>"><input type="hidden" name="ver" value="<?=h($shipment['ver'])?>">
-            <button type="submit" name="shipment_action" value="arrive" class="record-button"><?=tx('确认并入库','Receive into stock')?></button>
+            <label class="field"><?=tx('入库日期','Received date')?>
+              <input name="received_day" type="date" min="1900-01-01" max="2199-12-31" required value="<?=h(is_string($_POST['received_day']??null)?$_POST['received_day']:date('Y-m-d'))?>">
+            </label>
+            <div class="row-actions">
+              <button type="submit" name="shipment_action" value="arrive" class="record-button"><?=tx('确认并入库','Receive into stock')?></button>
+              <?=rec_link('shipments',tx('取消','Cancel'),$query+['view'=>$id],'record-button secondary')?>
+            </div>
           </form>
-          <?=rec_link('shipments',tx('取消','Cancel'),$query+['view'=>$id],'record-button secondary')?>
         <?php else: ?>
           <?php if (!$received): ?>
             <?=rec_link('shipments',tx('确认到仓','Confirm arrival'),$query+['arrive'=>$id],'record-button')?>
-            <?=rec_link('shipments',tx('编辑订单','Edit shipment'),$query+['edit'=>$id],'record-button secondary')?>
           <?php endif; ?>
+          <?=rec_link('shipments',tx('编辑订单','Edit shipment'),$query+['edit'=>$id],'record-button secondary')?>
+          <?=rec_link('shipments',tx('删除订单','Delete shipment'),$query+['remove'=>$id],'record-button secondary')?>
           <?=rec_link('shipments',tx('返回列表','Back to list'),$query,'record-button secondary')?>
         <?php endif; ?>
       </div>
+    </section>
+    <?php
+}
+
+function shipments_confirm_delete(array $query,array $shipment): void
+{
+    $id = (int)$shipment['id'];
+    ?>
+    <section class="record-panel">
+      <h2><?=tx('删除订单','Delete shipment')?></h2>
+      <p><?=h($shipment['day'].' · '.$shipment['carrier'].' · '.rec_warehouse_name($shipment['warehouse_name']))?></p>
+      <?php if ($shipment['arrived_at']!==null): ?>
+        <p><?=tx('删除已入库订单会从库存扣除该订单的商品数量。','Deleting this receipt subtracts its units from inventory.')?></p>
+      <?php endif; ?>
+      <form class="row-actions form-actions" method="post" action="<?=h(rec_url('shipments',$query+['remove'=>$id]))?>">
+        <?=csrf_field()?><input type="hidden" name="rid" value="<?=h($id)?>"><input type="hidden" name="ver" value="<?=h($shipment['ver'])?>">
+        <button type="submit" name="shipment_action" value="delete" class="record-button danger"><?=tx('确认删除','Confirm deletion')?></button>
+        <?=rec_link('shipments',tx('取消','Cancel'),$query,'record-button secondary')?>
+      </form>
     </section>
     <?php
 }

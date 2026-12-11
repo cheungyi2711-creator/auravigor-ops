@@ -78,9 +78,9 @@ function creator_field(string $key,string $type,string $label,bool $required=tru
     return rec_parse_field(['label'=>$label,'type'=>$type,'required'=>$required,'choices'=>$choices],$_POST[$key]??'');
 }
 
-function creator_save_redirect(string $page,array $scope): never
+function creator_save_redirect(string $page,array $scope,bool $deleted=false): never
 {
-    header('Location: '.rec_url($page,$scope+['saved'=>'1']),true,303);
+    header('Location: '.rec_url($page,$scope+['saved'=>$deleted?'delete':'1']),true,303);
     exit;
 }
 
@@ -138,7 +138,7 @@ function creator_directory_post(): void
         $db->exec('ROLLBACK');
         throw $error;
     }
-    creator_save_redirect('creators',$scope);
+    creator_save_redirect('creators',$scope,$action==='delete');
 }
 
 function creator_products(array $scope,array $account): array
@@ -161,15 +161,33 @@ function creator_save_day(int $accountId): void
 {
     $day=creator_actual_day('day',tx('日期','Date'));
     $count=creator_field('connected','count',tx('当天新建联人数','New creator contacts'));
-    $prior=rec_one('SELECT connected,ver FROM op_creator_connections WHERE account_id=? AND day=?',[$accountId,$day]);
-    $original=$_POST['observed_day']??'';
     $version=rec_unsigned($_POST['observed_ver']??'');
-    if ($prior && (int)$prior['connected']===$count) return;
-    if ($prior && ($day!==$original || (int)$prior['ver']!==$version)) {
+    $db=db();
+    $nextVersion=random_int(2,PHP_INT_MAX);
+    if ($version) {
+        $original=creator_actual_day('observed_day',tx('原记录日期','Original record date'));
+        if ($day!==$original && rec_scalar('SELECT 1 FROM op_creator_connections WHERE account_id=? AND day=?',[$accountId,$day])) {
+            throw new DomainException(tx('该日期已有建联记录，请选择其他日期。','A contact record already exists for this date. Choose another date.'));
+        }
+        $change=$db->prepare('UPDATE op_creator_connections SET day=?,connected=?,ver=? WHERE account_id=? AND day=? AND ver=?');
+        $change->execute([$day,$count,$nextVersion,$accountId,$original,$version]);
+        if ($change->rowCount()!==1) throw creator_stale();
+        return;
+    }
+    $change=$db->prepare('INSERT INTO op_creator_connections(account_id,day,connected,ver) VALUES(?,?,?,?) ON CONFLICT DO NOTHING');
+    $change->execute([$accountId,$day,$count,$nextVersion]);
+    if ($change->rowCount()!==1) {
         throw new DomainException(tx('该日期已有记录，请从列表打开该日期后再修改。','A record exists for this date. Open it from the list to update it.'));
     }
-    db()->prepare('INSERT INTO op_creator_connections(account_id,day,connected) VALUES(?,?,?)
-        ON CONFLICT(account_id,day) DO UPDATE SET connected=excluded.connected,ver=ver+1')->execute([$accountId,$day,$count]);
+}
+
+function creator_delete_day(int $accountId): void
+{
+    $day=creator_field('observed_day','date',tx('日期','Date'));
+    $version=rec_unsigned($_POST['observed_ver']??'');
+    $change=db()->prepare('DELETE FROM op_creator_connections WHERE account_id=? AND day=? AND ver=?');
+    $change->execute([$accountId,$day,$version]);
+    if ($change->rowCount()!==1) throw creator_stale();
 }
 
 function creator_save_followup(string $action,array $scope,array $account): void
@@ -178,7 +196,7 @@ function creator_save_followup(string $action,array $scope,array $account): void
     $version=rec_unsigned($_POST['ver']??'');
     $accountId=$scope['account'];
     if ($action!=='followup-add') {
-        $old=rec_one('SELECT ver FROM op_creator_collaborations WHERE id=? AND account_id=?',[$id,$accountId]);
+        $old=rec_one('SELECT created_day,ver FROM op_creator_collaborations WHERE id=? AND account_id=?',[$id,$accountId]);
         if (!$old || (int)$old['ver']!==$version) throw creator_stale();
     }
     if ($action==='followup-delete') {
@@ -190,6 +208,9 @@ function creator_save_followup(string $action,array $scope,array $account): void
         throw new DomainException(tx('请选择当前账号达人私域库里的达人。','Choose a creator from this account’s directory.'));
     }
     $paid=creator_field('paid','enum',tx('是否付费','Payment'),true,creator_payment_choices());
+    $createdDay=array_key_exists('created_day',$_POST)
+        ? creator_actual_day('created_day',tx('合作登记日期','Collaboration date'))
+        : ($old['created_day']??date('Y-m-d'));
     $fee=$paid==='yes' ? creator_field('fee_cents','amount',tx('付费金额（USD）','Payment amount (USD)')) : null;
     $product=creator_field('product_id','product',tx('寄样产品','Sample product'),false);
     $shipped=0;
@@ -216,11 +237,11 @@ function creator_save_followup(string $action,array $scope,array $account): void
         db()->prepare('INSERT INTO op_creator_collaborations(account_id,creator_id,product_id,created_day,fee_cents,
             shipped,recovered_day,videos,request_key) VALUES (?,?,?,?,?,?,?,?,?)
             ON CONFLICT(account_id,request_key) DO NOTHING')
-            ->execute([$accountId,$creatorId,$product,date('Y-m-d'),$fee,$shipped,$recoveredDay,$videos,$key]);
+            ->execute([$accountId,$creatorId,$product,$createdDay,$fee,$shipped,$recoveredDay,$videos,$key]);
     } else {
-        db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,fee_cents=?,shipped=?,
+        db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,created_day=?,fee_cents=?,shipped=?,
             recovered_day=?,videos=?,ver=ver+1 WHERE id=? AND account_id=?')
-            ->execute([$creatorId,$product,$fee,$shipped,$recoveredDay,$videos,$id,$accountId]);
+            ->execute([$creatorId,$product,$createdDay,$fee,$shipped,$recoveredDay,$videos,$id,$accountId]);
     }
 }
 
@@ -233,18 +254,26 @@ function creator_outreach_post(): void
     }
     if ($issue!==null) throw new DomainException($issue);
     $action=$_POST['record_action']??'';
-    if (!in_array($action,['daily-save','followup-add','followup-edit','followup-delete'],true)) throw creator_stale();
+    if (($_GET['mode']??'')==='history') {
+        if (!in_array($action,['edit','delete'],true)) throw creator_stale();
+        records_post('outreach');
+        return;
+    }
+    if (!in_array($action,['daily-save','daily-delete','followup-add','followup-edit','followup-delete'],true)) throw creator_stale();
     $db=db();
     $db->exec('BEGIN IMMEDIATE');
     try {
-        if ($action==='daily-save') creator_save_day($scope['account']);
-        else creator_save_followup($action,$scope,$account);
+        match ($action) {
+            'daily-save'=>creator_save_day($scope['account']),
+            'daily-delete'=>creator_delete_day($scope['account']),
+            default=>creator_save_followup($action,$scope,$account),
+        };
         $db->exec('COMMIT');
     } catch (Throwable $error) {
         $db->exec('ROLLBACK');
         throw $error;
     }
-    creator_save_redirect('outreach',$scope);
+    creator_save_redirect('outreach',$scope,in_array($action,['daily-delete','followup-delete'],true));
 }
 
 require_once __DIR__.'/creator-views.php';

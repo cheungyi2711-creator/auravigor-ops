@@ -62,12 +62,23 @@ function editors_conflict(): DomainException
     return new DomainException(tx('这条记录已被更新，请返回列表后重新打开。','This record has changed. Return to the list and reopen it.'));
 }
 
+function editors_has_work(array $day): bool
+{
+    return (int)($day['assigned']??0)>0 || (int)($day['completed']??0)>0;
+}
+
+function editors_has_history(int $id): bool
+{
+    return (bool)rec_scalar('SELECT 1 FROM op_editor_days WHERE editor_id=?
+        AND (assigned>0 OR completed>0 OR paid_cents>0) LIMIT 1',[$id]);
+}
+
 function editors_post(): void
 {
     editors_init();
     $period=editors_period();
     $action=$_POST['record_action']??null;
-    if (!in_array($action,['add','edit','delete','activity','payment'],true)) {
+    if (!in_array($action,['add','edit','delete','activity','payment','activity-delete','payment-delete'],true)) {
         throw new DomainException(tx('操作无效。','Invalid action.'));
     }
     $id=rec_unsigned($_POST['rid']??'');
@@ -77,18 +88,26 @@ function editors_post(): void
     try {
         $editor=$action==='add' ? [] : rec_one('SELECT * FROM op_editors WHERE id=?',[$id]);
         if ($action!=='add' && !$editor) throw editors_conflict();
-        if ($action==='activity' || $action==='payment') {
+        if (in_array($action,['activity','payment','activity-delete','payment-delete'],true)) {
             $day=$period['day']??'';
             if ($day!==($_GET['day']??null) || $day>date('Y-m-d')) {
                 throw new DomainException(tx('请选择今天或之前的日期。','Select today or an earlier date.'));
             }
-            editors_save_day($id,$day,$action,$version);
+            if (str_ends_with($action,'-delete')) {
+                $mode=$action==='activity-delete'?'remove-activity':'remove-payment';
+                if (rec_unsigned($_GET[$mode]??'')!==$id) throw editors_conflict();
+                editors_delete_day($id,$day,$action,$version);
+            } else {
+                editors_save_day($id,$day,$action,$version);
+            }
         } else {
             if ($action!=='add' && $version!==(int)$editor['ver']) throw editors_conflict();
             if ($action==='delete') {
-                if (rec_scalar('SELECT 1 FROM op_editor_days WHERE editor_id=? LIMIT 1',[$id])) {
-                    throw new DomainException(tx('这位剪辑人员已有业务记录，可以修改人员资料。','This editor has activity or payments. You can still update the profile.'));
+                if (rec_unsigned($_GET['remove']??'')!==$id) throw editors_conflict();
+                if (editors_has_history($id)) {
+                    throw new DomainException(tx('请先处理这位剪辑人员关联的剪辑和付款记录。','Resolve this editor’s work and payment records first.'));
                 }
+                $db->prepare('DELETE FROM op_editor_days WHERE editor_id=?')->execute([$id]);
                 $db->prepare('DELETE FROM op_editors WHERE id=?')->execute([$id]);
                 $name=$editor['name'];
             } else {
@@ -135,12 +154,27 @@ function editors_save_day(int $id,string $day,string $action,int $version): void
         ->execute([$id,$day,$assigned,$completed]);
 }
 
+function editors_delete_day(int $id,string $day,string $action,int $version): void
+{
+    $row=rec_one('SELECT * FROM op_editor_days WHERE editor_id=? AND day=?',[$id,$day]);
+    if ($action==='payment-delete') {
+        if (!$row || $version!==(int)$row['payment_version'] || (int)$row['paid_cents']===0) throw editors_conflict();
+        db()->prepare('UPDATE op_editor_days SET paid_cents=0,payment_version=payment_version+1 WHERE editor_id=? AND day=?')
+            ->execute([$id,$day]);
+        return;
+    }
+    if (!$row || $version!==(int)$row['work_version'] || !editors_has_work($row)) throw editors_conflict();
+    // Retain the versions even when both amounts are zero so old forms cannot recreate the removed records.
+    db()->prepare('UPDATE op_editor_days SET assigned=0,completed=0,work_version=work_version+1 WHERE editor_id=? AND day=?')
+        ->execute([$id,$day]);
+}
+
 function editors_page(): void
 {
     editors_init();
     $period=editors_period();
     $query=editors_query($period);
-    foreach (['edit','remove','activity','payment'] as $mode) {
+    foreach (['edit','remove','activity','payment','remove-activity','remove-payment'] as $mode) {
         $id=rec_unsigned($_GET[$mode]??'');
         if (!$id) continue;
         $editor=rec_one('SELECT * FROM op_editors WHERE id=?',[$id]);
@@ -157,7 +191,10 @@ function editors_page(): void
         editors_roster_form('add',$query);
         return;
     }
-    if (in_array($_GET['saved']??null,['add','edit','delete','activity','payment'],true)) {
+    $saved=$_GET['saved']??null;
+    if (in_array($saved,['delete','activity-delete','payment-delete'],true)) {
+        echo '<p class="record-notice" role="status">'.h(tx('记录已删除。','Record deleted.')).'</p>';
+    } elseif (in_array($saved,['add','edit','activity','payment'],true)) {
         echo '<p class="record-notice" role="status">'.h(tx('记录已保存。','Record saved.')).'</p>';
     }
     editors_roster($period,$query);
@@ -264,9 +301,12 @@ function editors_roster(array $period,array $query): void
                             <?php if ($monthly): ?>
                                 <?=rec_link('editors',tx('查看每日','View days'),$query+['details'=>$row['id']])?>
                             <?php elseif ($dayWritable): ?>
-                                <?=rec_link('editors',tx('记录剪辑','Log work'),$query+['activity'=>$row['id']])?>
+                                <?=rec_link('editors',editors_has_work($row)?tx('编辑剪辑','Edit work'):tx('记录剪辑','Log work'),$query+['activity'=>$row['id']])?>
+                                <?php if (editors_has_work($row)) echo rec_link('editors',tx('删除剪辑','Delete work'),$query+['remove-activity'=>$row['id']],'record-danger'); ?>
+                                <?php if ((int)$row['selected_paid']>0) echo rec_link('editors',tx('删除付款','Delete payment'),$query+['remove-payment'=>$row['id']],'record-danger'); ?>
                             <?php endif; ?>
                             <?=rec_link('editors',tx('编辑人员','Edit editor'),$query+['edit'=>$row['id']])?>
+                            <?=rec_link('editors',tx('删除人员','Delete editor'),$query+['remove'=>$row['id']],'record-danger')?>
                         </div></td>
                     </tr>
                 <?php endforeach; ?>
@@ -287,7 +327,7 @@ function editors_inline_payment(array $row,array $query): void
 {
     $submitted=($_POST['record_action']??null)==='payment' && rec_unsigned($_POST['rid']??'')===(int)$row['id'];
     $version=$submitted?rec_unsigned($_POST['ver']??''):(int)$row['payment_version'];
-    $value=$row['payment_version']?number_format($row['selected_paid']/100,2,'.',''):'';
+    $value=(int)$row['selected_paid']>0?number_format($row['selected_paid']/100,2,'.',''):'';
     ?>
     <form class="editor-payment row-actions" method="post" action="<?=h(rec_url('editors',$query))?>">
         <?=csrf_field()?><input type="hidden" name="record_action" value="payment">
@@ -305,7 +345,8 @@ function editors_month_details(int $id,array $period,array $query): void
 {
     $editor=rec_one('SELECT name FROM op_editors WHERE id=?',[$id]);
     if (!$editor) return;
-    $rows=rec_all('SELECT day,assigned,completed,paid_cents FROM op_editor_days WHERE editor_id=? AND day>=? AND day<? ORDER BY day DESC',[$id,$period['start'],$period['end']]);
+    $rows=rec_all('SELECT day,assigned,completed,paid_cents FROM op_editor_days WHERE editor_id=? AND day>=? AND day<?
+        AND (assigned>0 OR completed>0 OR paid_cents>0) ORDER BY day DESC',[$id,$period['start'],$period['end']]);
     ?>
     <section class="record-panel" id="editor-days">
         <div class="panel-head"><h2><?=h($editor['name'].' · '.$period['month'])?></h2><?=rec_link('editors',tx('关闭明细','Close details'),$query,'record-button secondary')?></div>
@@ -320,8 +361,10 @@ function editors_month_details(int $id,array $period,array $query): void
             <?php foreach ($rows as $row): ?>
                 <tr><th scope="row"><?=h($row['day'])?></th><td><?=h($row['assigned'])?></td><td><?=h($row['completed'])?></td>
                     <td><?=h(editors_cash((int)$row['paid_cents']))?></td><td><div class="row-actions">
-                    <?=rec_link('editors',tx('记录剪辑','Log work'),['day'=>$row['day'],'activity'=>$id])?>
-                    <?=rec_link('editors',tx('填写付款','Enter payment'),['day'=>$row['day'],'payment'=>$id])?>
+                    <?=rec_link('editors',editors_has_work($row)?tx('编辑剪辑','Edit work'):tx('记录剪辑','Log work'),['day'=>$row['day'],'activity'=>$id])?>
+                    <?php if (editors_has_work($row)) echo rec_link('editors',tx('删除剪辑','Delete work'),['day'=>$row['day'],'remove-activity'=>$id],'record-danger'); ?>
+                    <?=rec_link('editors',(int)$row['paid_cents']>0?tx('编辑付款','Edit payment'):tx('填写付款','Enter payment'),['day'=>$row['day'],'payment'=>$id])?>
+                    <?php if ((int)$row['paid_cents']>0) echo rec_link('editors',tx('删除付款','Delete payment'),['day'=>$row['day'],'remove-payment'=>$id],'record-danger'); ?>
                 </div></td></tr>
             <?php endforeach; ?>
             </tbody></table></div>
@@ -338,6 +381,7 @@ function editors_roster_form(string $mode,array $query,array $editor=[]): void
         'edit'=>tx('编辑剪辑人员','Edit editor'),
         default=>tx('新增剪辑人员','Add editor'),
     };
+    $hasHistory=$action==='delete' && editors_has_history((int)$editor['id']);
     ?>
     <section class="record-panel">
         <h2><?=h($title)?></h2>
@@ -348,7 +392,10 @@ function editors_roster_form(string $mode,array $query,array $editor=[]): void
                 <input type="hidden" name="ver" value="<?=h(rec_unsigned($_POST['ver']??$editor['ver']))?>">
             <?php endif; ?>
             <?php if ($action==='delete'): ?>
-                <p class="record-hint"><?=h(tx('确认删除人员：','Delete editor: ').$editor['name'])?></p>
+                <p class="record-hint"><?=h($editor['name'])?></p>
+                <?php if ($hasHistory): ?>
+                    <p class="record-hint"><?=h(tx('请先处理这位剪辑人员关联的剪辑和付款记录。','Resolve this editor’s work and payment records first.'))?></p>
+                <?php endif; ?>
             <?php else: ?>
                 <div class="field-grid">
                     <label class="field"><?=h(tx('人员姓名','Editor name'))?>
@@ -358,7 +405,9 @@ function editors_roster_form(string $mode,array $query,array $editor=[]): void
                 </div>
             <?php endif; ?>
             <div class="row-actions">
-                <button type="submit" class="record-button <?=$action==='delete'?'danger':''?>"><?=h($action==='delete'?tx('确认删除','Confirm deletion'):tx('保存','Save'))?></button>
+                <?php if (!$hasHistory): ?>
+                    <button type="submit" class="record-button <?=$action==='delete'?'danger':''?>"><?=h($action==='delete'?tx('确认删除','Confirm deletion'):tx('保存','Save'))?></button>
+                <?php endif; ?>
                 <?=rec_link('editors',tx('返回列表','Back to list'),$query,'record-button secondary')?>
                 <?php if ($action==='edit') echo rec_link('editors',tx('删除人员','Delete editor'),$query+['remove'=>$editor['id']],'record-danger'); ?>
             </div>
@@ -372,7 +421,7 @@ function editors_input(string $key,string|int $fallback): string|int
     return is_string($_POST[$key]??null)?$_POST[$key]:$fallback;
 }
 
-function editors_day_form(string $action,array $query,array $period,array $editor): void
+function editors_day_form(string $mode,array $query,array $period,array $editor): void
 {
     if (!isset($period['day']) || $period['day']>date('Y-m-d')) {
         echo '<section class="record-panel"><p class="muted">'.h(tx('请选择今天或之前的日期。','Select today or an earlier date.')).'</p>'.
@@ -381,31 +430,51 @@ function editors_day_form(string $action,array $query,array $period,array $edito
     }
     $day=$period['day'];
     $row=rec_one('SELECT * FROM op_editor_days WHERE editor_id=? AND day=?',[$editor['id'],$day]);
-    $payment=$action==='payment';
+    $payment=in_array($mode,['payment','remove-payment'],true);
+    $remove=str_starts_with($mode,'remove-');
+    $action=$remove?($payment?'payment-delete':'activity-delete'):$mode;
+    $hasRecord=$payment?(int)($row['paid_cents']??0)>0:editors_has_work($row);
+    if ($remove && !$hasRecord) {
+        echo '<section class="record-panel"><p class="muted">'.h(tx('这条记录已不存在。','This record no longer exists.')).'</p>'.
+            rec_link('editors',tx('返回列表','Back to list'),$query,'record-button secondary').'</section>';
+        return;
+    }
+    $title=match ($mode) {
+        'remove-payment'=>tx('删除付款记录','Delete payment'),
+        'remove-activity'=>tx('删除剪辑记录','Delete work'),
+        'payment'=>$hasRecord?tx('编辑付款','Edit payment'):tx('填写付款','Enter payment'),
+        default=>$hasRecord?tx('编辑剪辑','Edit work'):tx('记录剪辑','Log work'),
+    };
     $version=(int)($row[$payment?'payment_version':'work_version']??0);
     ?>
     <section class="record-panel">
-        <h2><?=h($payment?tx('填写付款','Enter payment'):tx('记录剪辑','Log work'))?></h2>
+        <h2><?=h($title)?></h2>
         <p class="muted"><?=h($editor['name'].' · '.$day)?></p>
-        <form class="record-form" method="post" action="<?=h(rec_url('editors',$query+[$action=>$editor['id']]))?>">
+        <form class="record-form" method="post" action="<?=h(rec_url('editors',$query+[$mode=>$editor['id']]))?>">
             <?=csrf_field()?><input type="hidden" name="record_action" value="<?=h($action)?>">
             <input type="hidden" name="rid" value="<?=h($editor['id'])?>">
             <input type="hidden" name="ver" value="<?=h(rec_unsigned($_POST['ver']??$version))?>">
-            <div class="field-grid">
+            <?php if ($remove): ?>
+                <p class="record-hint"><?=h($payment
+                    ? tx('当日已付','Paid that day').' '.editors_cash((int)$row['paid_cents'])
+                    : tx('当日新增','Added that day').' '.$row['assigned'].' · '.tx('当日已剪','Edited that day').' '.$row['completed'])?></p>
+            <?php else: ?><div class="field-grid">
                 <?php if ($payment): ?>
                     <label class="field"><?=h(tx('当日实付金额（人民币）','Daily payment (CNY)'))?>
                     <input name="payment" type="number" min="0" max="9999999.99" step="0.01" inputmode="decimal" required
-                        value="<?=h(editors_input('payment',$row && $row['payment_version']?number_format($row['paid_cents']/100,2,'.',''):''))?>"></label>
+                        value="<?=h(editors_input('payment',$hasRecord?number_format($row['paid_cents']/100,2,'.',''):''))?>"></label>
                 <?php else: ?>
                     <label class="field"><?=h(tx('当日新增条数','Added that day'))?>
                     <input name="assigned" type="number" min="0" max="9999999" step="1" inputmode="numeric" required value="<?=h(editors_input('assigned',$row['assigned']??0))?>"></label>
                     <label class="field"><?=h(tx('当日已剪条数','Edited that day'))?>
                     <input name="completed" type="number" min="0" max="9999999" step="1" inputmode="numeric" required value="<?=h(editors_input('completed',$row['completed']??0))?>"></label>
                 <?php endif; ?>
-            </div>
+            </div><?php endif; ?>
             <div class="row-actions">
-                <button type="submit" class="record-button"><?=h(tx('保存','Save'))?></button>
+                <button type="submit" class="record-button <?=$remove?'danger':''?>"><?=h($remove?tx('确认删除','Confirm deletion'):tx('保存','Save'))?></button>
                 <?=rec_link('editors',tx('返回列表','Back to list'),$query,'record-button secondary')?>
+                <?php if (!$remove && $hasRecord) echo rec_link('editors',tx('删除记录','Delete record'),
+                    $query+[$payment?'remove-payment':'remove-activity'=>$editor['id']],'record-danger'); ?>
             </div>
         </form>
     </section>

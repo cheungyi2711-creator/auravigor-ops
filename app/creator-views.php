@@ -41,8 +41,9 @@ function creator_status(?string $issue=null): void
 {
     if ($issue!==null) {
         echo '<p class="record-panel record-empty">'.h($issue).'</p>';
-    } elseif (($_GET['saved']??'')==='1') {
-        echo '<p class="record-notice" role="status">'.h(tx('记录已保存。','Record saved.')).'</p>';
+    } elseif (in_array($_GET['saved']??'',['1','edit','delete'],true)) {
+        echo '<p class="record-notice" role="status">'.h($_GET['saved']==='delete'
+            ? tx('记录已删除。','Record deleted.') : tx('记录已保存。','Record saved.')).'</p>';
     }
 }
 
@@ -148,7 +149,8 @@ function creator_directory_page(): void
         <?php foreach ($rows as $row): ?>
           <tr><td><?=h($row['name'])?></td><td><?=h($row['handle']?:'—')?></td><td><?=h($row['whatsapp']?:'—')?></td>
             <td><?=h(creator_tiers()[$row['tier']]??$row['tier'])?></td><td><?=nl2br(h($row['notes']?:'—'),false)?></td>
-            <td><?=rec_link('creators',tx('编辑','Edit'),$scope+['edit'=>(int)$row['id']])?></td></tr>
+            <td><div class="row-actions"><?=rec_link('creators',tx('编辑','Edit'),$scope+['edit'=>(int)$row['id']])?>
+              <?=rec_link('creators',tx('删除','Delete'),$scope+['remove'=>(int)$row['id']],'record-danger')?></div></td></tr>
         <?php endforeach; ?>
         </tbody></table></div>
       <?php endif; ?>
@@ -180,9 +182,9 @@ function creator_directory_form(array $scope,array $account,array $row): void
 
 function creator_daily_source(): string
 {
-    return 'SELECT day,connected FROM op_creator_connections WHERE account_id=?
+    return 'SELECT day,connected,1 current_record FROM op_creator_connections WHERE account_id=?
         UNION ALL
-        SELECT old.day,SUM(old.partnered) FROM op_outreach old WHERE old.account_id=? AND NOT EXISTS (
+        SELECT old.day,SUM(old.partnered),0 FROM op_outreach old WHERE old.account_id=? AND NOT EXISTS (
             SELECT 1 FROM op_creator_connections own WHERE own.account_id=old.account_id AND own.day=old.day
         ) GROUP BY old.day';
 }
@@ -197,6 +199,15 @@ function creator_outreach_page(): void
     creator_status($issue);
     if ($issue!==null) return;
     creator_tabs('outreach',$scope);
+    $mode=$_GET['mode']??'';
+    if ($mode==='history') {
+        creator_outreach_history($scope);
+        return;
+    }
+    if ($mode==='daily-delete') {
+        creator_daily_form($scope,true);
+        return;
+    }
     $id=$scope['account'];
     $edit=rec_unsigned($_GET['edit']??'');
     $remove=rec_unsigned($_GET['remove']??'');
@@ -208,13 +219,9 @@ function creator_outreach_page(): void
         else creator_followup_form($scope,$account,$row);
         return;
     }
-    if (($_GET['mode']??'')==='new') {
+    if ($mode==='new') {
         if (($_GET['type']??'')==='followup') creator_followup_form($scope,$account);
         else creator_daily_form($scope);
-        return;
-    }
-    if (($_GET['mode']??'')==='history') {
-        creator_outreach_history($scope);
         return;
     }
     $day=date('Y-m-d');
@@ -241,7 +248,7 @@ function creator_daily_list(array $scope,string $source): void
     $id=$scope['account'];
     $count=(int)rec_scalar("SELECT COUNT(*) FROM ($source) totals",[$id,$id]);
     [$offset,$pager]=creator_pager('outreach',$scope,$count,'daily_pg');
-    $days=rec_all("SELECT day,connected FROM ($source) totals ORDER BY day DESC LIMIT 25 OFFSET ?",[$id,$id,$offset]);
+    $days=rec_all("SELECT day,connected,current_record FROM ($source) totals ORDER BY day DESC LIMIT 25 OFFSET ?",[$id,$id,$offset]);
     $legacy=rec_scalar('SELECT 1 FROM op_outreach WHERE account_id=? LIMIT 1',[$id]);
     ?>
     <section class="record-panel">
@@ -254,8 +261,14 @@ function creator_daily_list(array $scope,string $source): void
           <th><?=h(tx('日期','Date'))?></th><th><?=h(tx('新建联人数','New contacts'))?></th><th><?=h(tx('操作','Actions'))?></th>
         </tr></thead><tbody>
         <?php foreach ($days as $day): ?>
-          <tr><td><?=h($day['day'])?></td><td><?=(int)$day['connected']?></td><td>
-            <?=rec_link('outreach',tx('更正','Edit'),$scope+['mode'=>'new','type'=>'daily','day'=>$day['day']])?></td></tr>
+          <tr><td><?=h($day['day'])?></td><td><?=(int)$day['connected']?></td><td><div class="row-actions">
+            <?php if ($day['current_record']): ?>
+              <?=rec_link('outreach',tx('编辑','Edit'),$scope+['mode'=>'new','type'=>'daily','day'=>$day['day']])?>
+              <?=rec_link('outreach',tx('删除','Delete'),$scope+['mode'=>'daily-delete','day'=>$day['day']],'record-danger')?>
+            <?php else: ?>
+              <?=rec_link('outreach',tx('编辑旧版日报','Edit old reports'),$scope+['mode'=>'history','day'=>$day['day']])?>
+            <?php endif; ?>
+          </div></td></tr>
         <?php endforeach; ?>
         </tbody></table></div>
       <?php endif; ?>
@@ -265,16 +278,25 @@ function creator_daily_list(array $scope,string $source): void
     <?php
 }
 
-function creator_daily_form(array $scope): void
+function creator_daily_form(array $scope,bool $remove=false): void
 {
-    $day=$_GET['day']??date('Y-m-d');
-    if (!is_string($day) || !preg_match('/^\d{4}-\d{2}-\d{2}$/D',$day)) $day=date('Y-m-d');
-    $row=rec_one('SELECT day,connected,ver FROM op_creator_connections WHERE account_id=? AND day=?',[$scope['account'],$day]);
+    $day=$_GET['day']??'';
+    $hasDay=is_string($day) && preg_match('/^\d{4}-\d{2}-\d{2}$/D',$day);
+    $row=$hasDay ? rec_one('SELECT day,connected,ver FROM op_creator_connections WHERE account_id=? AND day=?',[$scope['account'],$day]) : [];
+    if ($remove) {
+        if (!$row) {
+            creator_not_found('outreach',$scope);
+            return;
+        }
+        creator_daily_confirm($scope,$row);
+        return;
+    }
+    if (!$hasDay) $day=date('Y-m-d');
     $legacy=$row?'':rec_scalar('SELECT SUM(partnered) FROM op_outreach WHERE account_id=? AND day=?',[$scope['account'],$day]);
     $observed=$_POST['observed_day']??$day;
     $version=isset($_POST['observed_ver'])?rec_unsigned($_POST['observed_ver']):(int)($row['ver']??0);
     ?>
-    <section class="record-panel"><h2><?=h(tx('登记建联人数','Log new contacts'))?></h2>
+    <section class="record-panel"><h2><?=h($row?tx('编辑每日建联','Edit daily contacts'):tx('登记建联人数','Log new contacts'))?></h2>
       <form method="post" class="record-form">
         <?php creator_action_fields('daily-save'); ?>
         <input type="hidden" name="observed_day" value="<?=h(is_string($observed)?$observed:'')?>">
@@ -283,7 +305,29 @@ function creator_daily_form(array $scope): void
           <?php creator_control('day',tx('日期','Date'),'date',creator_saved_value('day',$row,$day)); ?>
           <?php creator_control('connected',tx('当天新建联人数','New contacts that day'),'count',creator_saved_value('connected',$row,$legacy??'')); ?>
         </div>
-        <?php creator_form_buttons('outreach',$scope); ?>
+        <div class="form-actions">
+          <button type="submit" class="record-button"><?=h(tx('保存','Save'))?></button>
+          <?=rec_link('outreach',tx('返回列表','Back to list'),$scope,'record-button secondary')?>
+          <?php if ($row) echo rec_link('outreach',tx('删除记录','Delete record'),$scope+['mode'=>'daily-delete','day'=>$row['day']],'record-danger'); ?>
+        </div>
+      </form>
+    </section>
+    <?php
+}
+
+function creator_daily_confirm(array $scope,array $row): void
+{
+    $hasLegacy=rec_scalar('SELECT 1 FROM op_outreach WHERE account_id=? AND day=? LIMIT 1',[$scope['account'],$row['day']]);
+    ?>
+    <section class="record-panel"><h2><?=h(tx('删除每日建联记录','Delete daily contact record'))?></h2>
+      <p><?=h($row['day'].' · '.tx('新建联人数','New contacts').' '.$row['connected'])?></p>
+      <?php if ($hasLegacy): ?><p class="record-hint"><?=h(tx('删除后，当天的旧版日报仍会计入建联人数。','The historical report for this date will count toward contacts after deletion.'))?></p><?php endif; ?>
+      <form method="post" class="record-form">
+        <?php creator_action_fields('daily-delete'); ?>
+        <input type="hidden" name="observed_day" value="<?=h($row['day'])?>">
+        <input type="hidden" name="observed_ver" value="<?=h($row['ver'])?>">
+        <div class="form-actions"><button type="submit" class="record-button danger"><?=h(tx('确认删除','Confirm delete'))?></button>
+          <?=rec_link('outreach',tx('取消','Cancel'),$scope,'record-button secondary')?></div>
       </form>
     </section>
     <?php
@@ -314,8 +358,9 @@ function creator_followup_list(array $scope): void
           <tr><td><?=h($row['created_day'])?></td><td><?=h($row['creator_name'])?></td><td><?=h($row['fee_cents']!==null?rec_cash((int)$row['fee_cents']):creator_payment_choices()['no'])?></td>
             <td><?=h($row['product_name']??'—')?></td><td><?=h($row['product_id']===null?'—':creator_shipment_choices()[$row['shipped']?'yes':'no'])?></td>
             <td><?=h($row['product_id']===null?'—':($row['recovered_day']??creator_return_choices()['no']))?></td>
-            <td><?=h($row['product_id']===null?'—':$row['videos'])?></td><td>
-            <?=rec_link('outreach',tx('跟进','Update'),$scope+['edit'=>(int)$row['id']])?></td></tr>
+            <td><?=h($row['product_id']===null?'—':$row['videos'])?></td><td><div class="row-actions">
+            <?=rec_link('outreach',tx('编辑','Edit'),$scope+['edit'=>(int)$row['id']])?>
+            <?=rec_link('outreach',tx('删除','Delete'),$scope+['remove'=>(int)$row['id']],'record-danger')?></div></td></tr>
         <?php endforeach; ?>
         </tbody></table></div>
       <?php endif; ?>
@@ -349,6 +394,7 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
           <?php creator_action_fields($row?'followup-edit':'followup-add',$row); ?>
           <?php if (!$row): ?><input type="hidden" name="request_key" value="<?=h($request)?>"><?php endif; ?>
           <div class="field-grid">
+            <?php creator_control('created_day',tx('合作登记日期','Collaboration date'),'date',creator_saved_value('created_day',$row,date('Y-m-d'))); ?>
             <?php creator_control('creator_id',tx('达人','Creator'),'account',creator_saved_value('creator_id',$row),true,$names); ?>
             <?php creator_control('paid',tx('是否付费','Payment'),'enum',$paid,true,creator_payment_choices()); ?>
             <div class="field" data-visible-when="paid=yes" <?=$paid==='yes'?'':'hidden'?>>
@@ -391,20 +437,33 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
 function creator_outreach_history(array $scope): void
 {
     $id=$scope['account'];
-    $count=(int)rec_scalar('SELECT COUNT(*) FROM op_outreach WHERE account_id=?',[$id]);
-    [$offset,$pager]=creator_pager('outreach',$scope+['mode'=>'history'],$count);
-    $legacy=rec_defs()['outreach'];
-    $rows=rec_all('SELECT day,contacted,partnered,videos,paid,notes FROM op_outreach WHERE account_id=?
-        ORDER BY day DESC,id DESC LIMIT 25 OFFSET ?',[$id,$offset]);
+    $query=$scope+['mode'=>'history'];
+    [$where,$params]=rec_filters('outreach');
+    $edit=rec_unsigned($_GET['edit']??'');
+    $remove=rec_unsigned($_GET['remove']??'');
+    $legacy=rec_scoped_def('outreach',$scope);
+    if ($remove) { rec_remove('outreach',$legacy,$query,$remove,'outreach',$where,$params,$edit===$remove); return; }
+    if ($edit) { rec_form('outreach',$legacy,$query,$edit,'outreach',$where,$params); return; }
+    $day=$_GET['day']??'';
+    $dateFilter=is_string($day) && preg_match('/^\d{4}-\d{2}-\d{2}$/D',$day);
+    $filter=' WHERE account_id=?'.($dateFilter?' AND day=?':'');
+    $params=$dateFilter ? [$id,$day] : [$id];
+    if ($dateFilter) $query['day']=$day;
+    $count=(int)rec_scalar('SELECT COUNT(*) FROM op_outreach'.$filter,$params);
+    [$offset,$pager]=creator_pager('outreach',$query,$count);
+    $rows=rec_all('SELECT id,day,contacted,partnered,videos,paid,notes FROM op_outreach'.$filter.
+        ' ORDER BY day DESC,id DESC LIMIT 25 OFFSET ?',[...$params,$offset]);
     $columns=['day','contacted','partnered','videos','paid','notes'];
     ?>
     <section class="record-panel"><div class="panel-head"><h2><?=h(tx('旧版日报','Old daily reports'))?></h2>
       <?=rec_link('outreach',tx('返回每日达人数据','Back to daily creator activity'),$scope,'record-button secondary')?></div>
       <div class="record-table-wrap"><table class="record-table"><thead><tr>
-        <?php foreach ($columns as $key): ?><th><?=h(rec_heading($legacy,$key))?></th><?php endforeach; ?>
+        <?php foreach ($columns as $key): ?><th><?=h(rec_heading($legacy,$key))?></th><?php endforeach; ?><th><?=h(tx('操作','Actions'))?></th>
       </tr></thead><tbody>
         <?php foreach ($rows as $row): ?>
-          <tr><?php foreach ($columns as $key): ?><td><?=nl2br(h(rec_display('outreach',$key,$row,$legacy)),false)?></td><?php endforeach; ?></tr>
+          <tr><?php foreach ($columns as $key): ?><td><?=nl2br(h(rec_display('outreach',$key,$row,$legacy)),false)?></td><?php endforeach; ?>
+            <td><div class="row-actions"><?=rec_link('outreach',tx('编辑','Edit'),$query+['edit'=>(int)$row['id']])?>
+              <?=rec_link('outreach',tx('删除','Delete'),$query+['remove'=>(int)$row['id']],'record-danger')?></div></td></tr>
         <?php endforeach; ?>
       </tbody></table></div>
       <?=$pager?>

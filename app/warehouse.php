@@ -112,10 +112,12 @@ function shipments_validated_items(): array
     return $items;
 }
 
-function shipments_redirect(int $id, string $notice, bool $received=false): never
+function shipments_redirect(int $id, string $notice, array $filters, bool $received=false): never
 {
-    $query = ['view'=>$id, 'saved'=>$notice]+shipments_filters();
+    $query = ['saved'=>$notice]+$filters;
+    if ($id) $query['view']=$id;
     if ($received) $query['status']='received';
+    else unset($query['status']);
     header('Location: '.rec_url('shipments',$query), true,303);
     exit;
 }
@@ -129,13 +131,13 @@ function shipments_post(): void
         shipments_input_rows();
         return;
     }
-    if (!in_array($action,['add','edit','arrive'],true)) {
+    if (!in_array($action,['add','edit','arrive','delete'],true)) {
         throw new DomainException(tx('操作无效。','Invalid action.'));
     }
     $id = rec_unsigned($_POST['rid']??'');
     $ver = rec_unsigned($_POST['ver']??'');
     $key = '';
-    if ($action!=='arrive') {
+    if ($action==='add' || $action==='edit') {
         $warehouse = shipments_post_field('warehouse_id','warehouse',tx('目的海外仓','Destination warehouse'));
         $carrier = shipments_post_field('carrier','text',tx('物流公司','Carrier'));
         $day = shipments_post_field('day','date',tx('发运日期','Shipment date'));
@@ -150,26 +152,52 @@ function shipments_post(): void
     }
 
     $db = db();
+    $filter = shipments_filters();
     $db->exec('BEGIN IMMEDIATE');
     try {
+        $shipment = $action==='add' ? [] : shipments_find($id);
+        if ($action!=='add' && (!$shipment || (isset($filter['warehouse']) && (int)$shipment['warehouse_id']!==$filter['warehouse']))) {
+            throw new DomainException(shipments_changed());
+        }
+        $received = ($shipment['arrived_at']??null)!==null;
+        if ($action!=='add' && !($action==='arrive' && $received) && (int)$shipment['ver']!==$ver) {
+            throw new DomainException(shipments_changed());
+        }
         if ($action==='arrive') {
-            shipments_receive($db,$id,$ver);
+            if (!$received) {
+                $receipt = isset($_POST['received_day'])
+                    ? shipments_post_field('received_day','date',tx('入库日期','Received date')) : date('Y-m-d');
+                shipments_receive($db,$shipment,$receipt);
+            }
+        } elseif ($action==='delete') {
+            if ($received) shipments_reconcile_inventory($db,[],[],$shipment,shipments_lines($id));
+            $db->prepare('DELETE FROM op_warehouse_shipments WHERE id=?')->execute([$id]);
         } elseif ($action==='add') {
-            $existing = (int)rec_scalar('SELECT id FROM op_warehouse_shipments WHERE request_key=?',[$key]);
+            $existing = rec_one('SELECT id,warehouse_id,arrived_at FROM op_warehouse_shipments WHERE request_key=?',[$key]);
             if ($existing) {
                 $db->exec('COMMIT');
-                shipments_redirect($existing,'record');
+                if (isset($filter['warehouse'])) $filter['warehouse']=(int)$existing['warehouse_id'];
+                shipments_redirect((int)$existing['id'],'record',$filter,$existing['arrived_at']!==null);
             }
             $db->prepare('INSERT INTO op_warehouse_shipments(request_key,warehouse_id,carrier,day,total_cents)
                 VALUES(?,?,?,?,?)')->execute([$key,$warehouse,$carrier,$day,$total]);
             $id = (int)$db->lastInsertId();
             shipments_save_items($db,$id,$items);
+            if (isset($filter['warehouse'])) $filter['warehouse']=$warehouse;
         } else {
-            $update = $db->prepare('UPDATE op_warehouse_shipments SET warehouse_id=?,carrier=?,day=?,total_cents=?,ver=ver+1
-                WHERE id=? AND ver=? AND arrived_at IS NULL');
-            $update->execute([$warehouse,$carrier,$day,$total,$id,$ver]);
-            if ($update->rowCount()!==1) throw new DomainException(shipments_changed());
+            $beforeItems = $received ? shipments_lines($id) : [];
+            $receivedAt = $shipment['arrived_at'];
+            if ($received && isset($_POST['received_day'])) {
+                $receipt = shipments_post_field('received_day','date',tx('入库日期','Received date'));
+                if ($receipt!==substr($receivedAt,0,10)) $receivedAt=shipments_received_at($receipt);
+            }
+            $db->prepare('UPDATE op_warehouse_shipments SET warehouse_id=?,carrier=?,day=?,total_cents=?,arrived_at=?,ver=ver+1
+                WHERE id=?')->execute([$warehouse,$carrier,$day,$total,$receivedAt,$id]);
             shipments_save_items($db,$id,$items);
+            if ($received) {
+                shipments_reconcile_inventory($db,['warehouse_id'=>$warehouse,'carrier'=>$carrier],shipments_lines($id),$shipment,$beforeItems);
+            }
+            if (isset($filter['warehouse'])) $filter['warehouse']=$warehouse;
         }
         $db->exec('COMMIT');
     } catch (Throwable $error) {
@@ -179,12 +207,13 @@ function shipments_post(): void
         }
         throw $error;
     }
-    shipments_redirect($id,$action==='arrive'?'arrived':'record',$action==='arrive');
+    if ($action==='delete') shipments_redirect(0,'deleted',$filter,$received);
+    shipments_redirect($id,$action==='arrive'?'arrived':'record',$filter,$received || $action==='arrive');
 }
 
 function shipments_changed(): string
 {
-    return tx('订单已变更或已入库，请重新打开后查看。','This shipment changed or was received. Reopen it to continue.');
+    return tx('订单已变更，请重新打开后操作。','This shipment has changed. Reopen it to continue.');
 }
 
 function shipments_save_items(PDO $db,int $id,array $items): void
@@ -199,23 +228,49 @@ function shipments_save_items(PDO $db,int $id,array $items): void
     }
 }
 
-function shipments_receive(PDO $db,int $id,int $ver): void
+function shipments_received_at(string $day): string
 {
-    $shipment = shipments_find($id);
-    if (!$shipment) throw new DomainException(shipments_changed());
-    if ($shipment['arrived_at']!==null) return;
-    if ($ver!==(int)$shipment['ver']) throw new DomainException(shipments_changed());
+    return $day===date('Y-m-d') ? date('Y-m-d H:i:s') : $day;
+}
+
+function shipments_receive(PDO $db,array $shipment,string $day): void
+{
+    $id = (int)$shipment['id'];
     $items = shipments_lines($id);
     if (!$items) throw new DomainException(tx('这张订单没有商品明细。','This shipment has no product lines.'));
+    shipments_reconcile_inventory($db,$shipment,$items);
+    $db->prepare('UPDATE op_warehouse_shipments SET arrived_at=?,ver=ver+1 WHERE id=?')
+        ->execute([shipments_received_at($day),$id]);
+}
 
+function shipments_reconcile_inventory(PDO $db,array $after,array $afterItems,array $before=[],array $beforeItems=[]): void
+{
+    $changes = [];
+    foreach ($beforeItems as $item) {
+        $changes[(int)$before['warehouse_id']][$item['name']] = -(int)$item['quantity'];
+    }
+    foreach ($afterItems as $item) {
+        $warehouse = (int)$after['warehouse_id'];
+        $name = $item['name'];
+        $changes[$warehouse][$name] = ($changes[$warehouse][$name]??0)+(int)$item['quantity'];
+    }
     $upsert = $db->prepare('INSERT INTO op_inventory(warehouse_id,name,on_hand,in_transit,planned,carrier)
         VALUES(?,?,?,0,0,?) ON CONFLICT(warehouse_id,name) DO UPDATE
         SET on_hand=op_inventory.on_hand+excluded.on_hand,ver=op_inventory.ver+1');
-    foreach ($items as $item) {
-        $upsert->execute([$shipment['warehouse_id'],$item['name'],$item['quantity'],$shipment['carrier']]);
+    $deduct = $db->prepare('UPDATE op_inventory SET on_hand=on_hand+?,ver=ver+1
+        WHERE warehouse_id=? AND name=? AND on_hand>=?');
+    foreach ($changes as $warehouse=>$items) {
+        foreach ($items as $name=>$delta) {
+            if ($delta>0) {
+                $upsert->execute([$warehouse,(string)$name,$delta,$after['carrier']]);
+            } elseif ($delta<0) {
+                $deduct->execute([$delta,$warehouse,(string)$name,-$delta]);
+                if ($deduct->rowCount()!==1) {
+                    throw new DomainException(tx('当前库存不足以撤回这批入库数量。请核对后再修改或删除。','Current stock cannot cover this receipt adjustment. Verify inventory before editing or deleting.'));
+                }
+            }
+        }
     }
-    $db->prepare('UPDATE op_warehouse_shipments SET arrived_at=?,ver=ver+1 WHERE id=?')
-        ->execute([date('Y-m-d H:i:s'),$id]);
 }
 
 require_once __DIR__.'/warehouse-views.php';

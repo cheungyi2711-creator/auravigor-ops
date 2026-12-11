@@ -171,8 +171,8 @@ function rec_table(string $page,array $def,array $rows,array $query): void
             else echo nl2br(h($display),false);
             echo '</td>';
         }
-        $update=$page==='plans' ? tx('更新状态','Update status') : tx('编辑','Edit');
-        echo '<td><div class="row-actions">'.rec_link($page,$update,$query+['edit'=>$row['id']]).'</div></td></tr>';
+        echo '<td><div class="row-actions">'.rec_link($page,tx('编辑','Edit'),$query+['edit'=>$row['id']]).
+            rec_link($page,tx('删除','Delete'),$query+['remove'=>$row['id']],'record-danger').'</div></td></tr>';
         if ($page==='plans') {
             echo '<tr class="plan-content-row"><td colspan="'.(count($def['cols'])+1).'"><b>'.
                 h(tx('计划内容','Plan details')).'</b><div class="plan-content">'.h($row['title']).'</div></td></tr>';
@@ -275,11 +275,11 @@ function rec_form(string $page,array $def,array $query,int $edit,string $storage
     }
     echo '</div><div class="row-actions"><button class="record-button" type="submit">'.h(tx('保存','Save')).'</button>';
     echo rec_link($page,tx('返回列表','Back to list'),$query,'record-button secondary');
-    if ($edit) echo rec_link($page,tx('删除记录','Delete record'),$query+['remove'=>$edit],'record-danger');
+    if ($edit) echo rec_link($page,tx('删除记录','Delete record'),$query+['edit'=>$edit,'remove'=>$edit],'record-danger');
     echo '</div></form></section>';
 }
 
-function rec_remove(string $page,array $def,array $query,int $id,string $storage,string $where,array $params): void
+function rec_remove(string $page,array $def,array $query,int $id,string $storage,string $where,array $params,bool $fromEdit): void
 {
     $row=rec_scope_record($storage,$id,$where,$params);
     echo '<section class="record-panel"><h2>'.h(tx('删除记录','Delete record')).'</h2>';
@@ -289,7 +289,8 @@ function rec_remove(string $page,array $def,array $query,int $id,string $storage
     }
     $label=$row['title']??$row['name']??$row['day']??'';
     echo '<p>'.h(tx('确认删除这条','Permanently delete this ').$def['singular'].($label!==''?' · '.$label:'').tx('？','?')).'</p>';
-    echo '<form method="post" class="row-actions">'.csrf_field().'<input type="hidden" name="record_action" value="delete"><input type="hidden" name="rid" value="'.$id.'"><input type="hidden" name="ver" value="'.h($row['ver']).'"><button type="submit" class="record-button danger">'.h(tx('确认删除','Confirm deletion')).'</button>'.rec_link($page,tx('取消','Cancel'),$query+['edit'=>$id],'record-button secondary').'</form></section>';
+    $cancelQuery=$fromEdit ? $query+['edit'=>$id] : $query;
+    echo '<form method="post" class="row-actions">'.csrf_field().'<input type="hidden" name="record_action" value="delete"><input type="hidden" name="rid" value="'.$id.'"><input type="hidden" name="ver" value="'.h($row['ver']).'"><button type="submit" class="record-button danger">'.h(tx('确认删除','Confirm deletion')).'</button>'.rec_link($page,tx('取消','Cancel'),$cancelQuery,'record-button secondary').'</form></section>';
 }
 
 function rec_legacy_links(): void
@@ -323,7 +324,7 @@ function records_page(string $page): void
     [$where,$params,$query]=rec_filters($storage);
     $edit=rec_unsigned($_GET['edit']??'');
     $remove=rec_unsigned($_GET['remove']??'');
-    if ($remove) { rec_remove($page,$def,$query,$remove,$storage,$where,$params); return; }
+    if ($remove) { rec_remove($page,$def,$query,$remove,$storage,$where,$params,$edit===$remove); return; }
     if ($edit || (($_GET['mode']??'')==='new' && !isset($query['legacy']))) {
         rec_form($page,$def,$query,$edit,$storage,$where,$params);
         return;

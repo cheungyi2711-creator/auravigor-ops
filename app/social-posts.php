@@ -19,24 +19,31 @@ function social_posts_account(): ?array
 
 function social_posts_init(): void
 {
-    if (!rec_scalar("SELECT 1 FROM sqlite_master WHERE type='table' AND name='op_social_posts'")) {
-        db()->exec(<<<'SQL'
+    $versionColumn="SELECT 1 FROM pragma_table_info('op_social_posts') WHERE name='ver'";
+    if (rec_scalar($versionColumn)) return;
+    $db=db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $db->exec(<<<'SQL'
 CREATE TABLE IF NOT EXISTS op_social_posts (
     account_id INTEGER NOT NULL REFERENCES op_accounts(id),
     day TEXT NOT NULL,
     post_count INTEGER NOT NULL CHECK (post_count BETWEEN 0 AND 9999999),
+    ver INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (account_id, day)
 ) WITHOUT ROWID
 SQL);
+        if (!rec_scalar($versionColumn)) $db->exec('ALTER TABLE op_social_posts ADD COLUMN ver INTEGER NOT NULL DEFAULT 1');
+        $db->exec('COMMIT');
+    } catch (Throwable $error) {
+        $db->exec('ROLLBACK');
+        throw $error;
     }
 }
 
-function social_posts_day(): string
+function social_posts_day(mixed $value): string
 {
-    return rec_parse_field(
-        ['label'=>tx('日期','Date'), 'type'=>'date', 'required'=>true],
-        $_GET['day'] ?? date('Y-m-d')
-    );
+    return rec_parse_field(['label'=>tx('日期','Date'), 'type'=>'date', 'required'=>true], $value);
 }
 
 function social_posts_post(): void
@@ -45,18 +52,44 @@ function social_posts_post(): void
     if ($account === null) {
         throw new DomainException(tx('请选择 Instagram 或 Facebook。','Select Instagram or Facebook.'));
     }
-    $day = social_posts_day();
-    $count = rec_parse_field(
-        ['label'=>tx('更新帖子数','Posts published'), 'type'=>'count', 'required'=>true],
-        $_POST['post_count'] ?? ''
-    );
+    $day = social_posts_day($_GET['day'] ?? date('Y-m-d'));
+    $id = (int)$account['id'];
+    $action = $_POST['record_action'] ?? 'save';
+    $version = rec_unsigned($_POST['ver'] ?? '');
+    if (!in_array($action,['save','delete'],true)) throw new DomainException(tx('操作无效。','Invalid action.'));
     social_posts_init();
-    db()->prepare(
-        'INSERT INTO op_social_posts (account_id,day,post_count) VALUES (?,?,?)
-         ON CONFLICT(account_id,day) DO UPDATE SET post_count=excluded.post_count'
-    )->execute([$account['id'], $day, $count]);
+    $db = db();
+    $targetDay = $day;
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        if ($action === 'delete') {
+            $change = $db->prepare('DELETE FROM op_social_posts WHERE account_id=? AND day=? AND ver=?');
+            $change->execute([$id,$day,$version]);
+        } else {
+            $targetDay = social_posts_day($_POST['post_day'] ?? $day);
+            $count = rec_parse_field(['label'=>tx('更新帖子数','Posts published'),'type'=>'count','required'=>true],$_POST['post_count'] ?? '');
+            $nextVersion = random_int(2,PHP_INT_MAX);
+            if (!$version || $targetDay !== $day) {
+                if (rec_scalar('SELECT 1 FROM op_social_posts WHERE account_id=? AND day=?',[$id,$targetDay])) {
+                    throw new DomainException(tx('该日期已有发帖记录，请从列表编辑该记录。','A post record already exists for this date. Open it from the list to edit it.'));
+                }
+            }
+            if ($version) {
+                $change = $db->prepare('UPDATE op_social_posts SET day=?,post_count=?,ver=? WHERE account_id=? AND day=? AND ver=?');
+                $change->execute([$targetDay,$count,$nextVersion,$id,$day,$version]);
+            } else {
+                $change = $db->prepare('INSERT INTO op_social_posts (account_id,day,post_count,ver) VALUES (?,?,?,?)');
+                $change->execute([$id,$targetDay,$count,$nextVersion]);
+            }
+        }
+        if ($change->rowCount() !== 1) throw new DomainException(tx('这条记录已被修改或删除，请重新打开后再试。','This record changed or was deleted. Reopen it and try again.'));
+        $db->exec('COMMIT');
+    } catch (Throwable $error) {
+        $db->exec('ROLLBACK');
+        throw $error;
+    }
 
-    $query = ['channel'=>$account['channel_id'], 'account'=>$account['id'], 'day'=>$day, 'saved'=>1];
+    $query = ['channel'=>$account['channel_id'], 'account'=>$account['id'], 'day'=>$targetDay, 'saved'=>$action==='delete'?'delete':'1'];
     header('Location: '.rec_url('social-posts',$query), true, 303);
     exit;
 }
@@ -72,14 +105,18 @@ function social_posts_page(): void
     $query = ['channel'=>$account['channel_id'], 'account'=>$account['id']];
     $today = date('Y-m-d');
     try {
-        $day = social_posts_day();
+        $day = social_posts_day($_GET['day'] ?? $today);
     } catch (DomainException $e) {
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
             echo '<p class="alert" role="alert">'.h($e->getMessage()).'</p>';
         }
         $day = $today;
     }
-    $count = rec_scalar('SELECT post_count FROM op_social_posts WHERE account_id=? AND day=?', [$account['id'], $day]);
+    $row = rec_one('SELECT post_count,ver FROM op_social_posts WHERE account_id=? AND day=?', [$account['id'], $day]);
+    if (($_GET['remove'] ?? '') === '1') {
+        social_posts_confirm($query,$day,$row);
+        return;
+    }
     $total = (int)rec_scalar('SELECT COUNT(*) FROM op_social_posts WHERE account_id=?', [$account['id']]);
     $pages = max(1, (int)ceil($total / 25));
     $page = max(1, min($pages, rec_unsigned($_GET['pg'] ?? '')));
@@ -87,10 +124,13 @@ function social_posts_page(): void
         'SELECT day,post_count FROM op_social_posts WHERE account_id=? ORDER BY day DESC LIMIT 25 OFFSET ?',
         [$account['id'], ($page - 1) * 25]
     );
-    $hasRecord = $count !== false;
-    if (($_GET['saved'] ?? '') === '1') {
-        echo '<p class="record-notice" role="status">'.h(tx('发帖数量已保存。','Post count saved.')).'</p>';
+    if (in_array($_GET['saved'] ?? '', ['1','delete'],true)) {
+        echo '<p class="record-notice" role="status">'.h($_GET['saved']==='delete'
+            ? tx('发帖记录已删除。','Post record deleted.') : tx('发帖数量已保存。','Post count saved.')).'</p>';
     }
+    $editDay = $_POST['post_day'] ?? $day;
+    $editCount = $_POST['post_count'] ?? $row['post_count'] ?? '';
+    $version = rec_unsigned($_POST['ver'] ?? $row['ver'] ?? '');
     ?>
     <section class="record-panel">
       <div class="panel-head">
@@ -111,14 +151,22 @@ function social_posts_page(): void
       </form>
       <form class="record-form" method="post" action="<?=h(rec_url('social-posts',$query+['day'=>$day]))?>">
         <?=csrf_field()?>
+        <input type="hidden" name="record_action" value="save">
+        <input type="hidden" name="ver" value="<?=h($version)?>">
         <div class="field-grid">
           <div class="field">
-            <label for="social-post-count"><?=h($day)?> · <?=$day===$today?tx('今日更新帖子数','Posts published today'):tx('更新帖子数','Posts published')?></label>
+            <label for="social-post-record-day"><?=tx('发帖日期','Post date')?></label>
+            <input id="social-post-record-day" name="post_day" type="date" required min="1900-01-01" max="2199-12-31" value="<?=h(is_string($editDay)?$editDay:$day)?>">
+          </div>
+          <div class="field">
+            <label for="social-post-count"><?=tx('更新帖子数','Posts published')?></label>
             <input id="social-post-count" name="post_count" required type="number" min="0" max="9999999" step="1" inputmode="numeric"
-                   value="<?=$hasRecord?(int)$count:''?>">
+                   value="<?=h(is_scalar($editCount)?$editCount:'')?>">
           </div>
         </div>
-        <div class="row-actions"><button class="record-button" type="submit"><?=tx('保存','Save')?></button></div>
+        <div class="row-actions"><button class="record-button" type="submit"><?=tx('保存','Save')?></button>
+          <?php if ($row) echo rec_link('social-posts',tx('删除记录','Delete record'),$query+['day'=>$day,'remove'=>1],'record-danger'); ?>
+        </div>
       </form>
     </section>
     <section class="record-panel">
@@ -134,7 +182,8 @@ function social_posts_page(): void
           <tr>
             <td><?=h($record['day'])?></td>
             <td><?=(int)$record['post_count']?></td>
-            <td><?=rec_link('social-posts',tx('编辑','Edit'),$query+['day'=>$record['day'],'pg'=>$page])?></td>
+            <td><div class="row-actions"><?=rec_link('social-posts',tx('编辑','Edit'),$query+['day'=>$record['day'],'pg'=>$page])?>
+              <?=rec_link('social-posts',tx('删除','Delete'),$query+['day'=>$record['day'],'pg'=>$page,'remove'=>1],'record-danger')?></div></td>
           </tr>
           <?php endforeach; ?>
           </tbody>
@@ -148,6 +197,28 @@ function social_posts_page(): void
       </nav>
       <?php endif; ?>
       <?php endif; ?>
+    </section>
+    <?php
+}
+
+function social_posts_confirm(array $query,string $day,array $row): void
+{
+    $query += ['day'=>$day];
+    if (!$row) {
+        echo '<section class="record-panel record-empty"><strong>'.h(tx('找不到这条记录。','This record could not be found.')).'</strong>'.
+            rec_link('social-posts',tx('返回列表','Back to list'),$query).'</section>';
+        return;
+    }
+    ?>
+    <section class="record-panel"><h2><?=h(tx('删除发帖记录','Delete post record'))?></h2>
+      <p><?=h($day.' · '.tx('更新帖子数','Posts published').' '.$row['post_count'])?></p>
+      <form method="post" class="record-form">
+        <?=csrf_field()?>
+        <input type="hidden" name="record_action" value="delete">
+        <input type="hidden" name="ver" value="<?=h($row['ver'])?>">
+        <div class="row-actions"><button type="submit" class="record-button danger"><?=h(tx('确认删除','Confirm delete'))?></button>
+          <?=rec_link('social-posts',tx('取消','Cancel'),$query,'record-button secondary')?></div>
+      </form>
     </section>
     <?php
 }
