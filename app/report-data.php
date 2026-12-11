@@ -193,10 +193,14 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
         WHERE $scope AND r.day>=? AND r.day<? AND NOT EXISTS (SELECT 1 FROM op_creator_connections n
             WHERE n.account_id=r.account_id AND n.day=r.day) GROUP BY a.id,a.name,r.day ORDER BY day,account",
         [...$periodParams,...$periodParams]);
-    $summary[] = [tx('本期新建联达人','New creator contacts'),report_sum($daily,'connected'),tx('人','creators')];
+    $contactTotal = report_sum($daily,'connected');
+    $summary[] = [tx('本期新建联达人','New creator contacts'),$contactTotal,tx('人','creators')];
     $contactsTitle = $period === 'week' ? tx('本周达人建联','Weekly creator contacts') : tx('本月达人建联','Monthly creator contacts');
-    $sections[] = report_section($contactsTitle,
-        [$accountHeader,$dateHeader,tx('建联人数','New contacts')],$daily,[1=>'date',2=>'int']);
+    $contactsNote = sprintf(tx('合计 %d 人',$contactTotal === 1 ? 'Total: %d person' : 'Total: %d people'),$contactTotal);
+    $contactsSection = report_section($contactsTitle,
+        [$accountHeader,$dateHeader,tx('建联人数','New contacts')],$daily,[1=>'date',2=>'int'],$contactsNote);
+    $contactsSection['keepTogether'] = true;
+    $sections[] = $contactsSection;
 
     $legacy = rec_all("SELECT a.name account,r.day,r.contacted,r.partnered,r.paid,r.notes FROM op_outreach r
         JOIN op_accounts a ON a.id=r.account_id WHERE $scope AND r.day>=? AND r.day<? ORDER BY r.day,a.name,r.id",$periodParams);

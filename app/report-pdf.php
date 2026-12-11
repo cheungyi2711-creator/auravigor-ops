@@ -12,6 +12,7 @@ final class ReportPdf
     private const HEIGHT = 595;
     private const LEFT = 36;
     private const TABLE_WIDTH = 770;
+    private const TOP = 51;
     private const BOTTOM = 43;
     private const INK = '0.09 0.15 0.24';
     private const BLUE = '0.07 0.26 0.54';
@@ -61,8 +62,10 @@ final class ReportPdf
             $this->pages[] = $this->content;
         }
         $this->content = '';
+        $this->y = self::HEIGHT - self::TOP;
+        if ($this->pages) return;
+
         $this->fill(self::LEFT, self::HEIGHT - 37, self::TABLE_WIDTH, 3, self::BLUE);
-        $this->y = self::HEIGHT - 51;
         $this->paragraph($this->report['title'], 19, 25, self::BLUE, true);
         $this->paragraph($this->report['scope'], 12, 17, self::INK, true);
         $period = sprintf(tx('报告期间 %s 至 %s', 'Reporting period %s to %s'), $this->report['from'], $this->report['through']);
@@ -96,10 +99,31 @@ final class ReportPdf
         $widths = $this->columnWidths($headers, $rows, $formats, $size);
         $headerCells = $this->cells($headers, $widths, $size, true);
         $headerCount = max(array_map('count', $headerCells));
+        $bodyCells = function (array $row) use ($headers, $formats, $summary, $widths, $size): array {
+            $values = [];
+            foreach ($headers as $column => $_) {
+                $format = $formats[$column] ?? '';
+                if ($summary && $column === 1 && in_array($row[2] ?? '', ['USD','RMB'], true)) {
+                    $format = 'decimal';
+                }
+                $values[] = $this->format($row[$column] ?? null, $format);
+            }
+            return $this->cells($values, $widths, $size);
+        };
         $note = (string)($section['note'] ?? '');
         $notes = $note === '' ? [] : $this->wrap($note, self::TABLE_WIDTH, 9);
-        $reserved = 27 + count($notes) * 13 + ($headerCount + 1) * $leading + 15;
-        if ($this->y - min($reserved, 180) < self::BOTTOM) {
+        $reserved = min(27 + count($notes) * 13 + ($headerCount + 1) * $leading + 15, 180);
+        if (($section['keepTogether'] ?? false) && $rows) {
+            $titleLines = count($this->wrap($title, self::TABLE_WIDTH, 13, true));
+            $height = $titleLines * 18 + 4 + count($notes) * 13 + ($notes ? 4 : 0) + $headerCount * $leading + 10;
+            $pageRoom = self::HEIGHT - self::TOP - self::BOTTOM;
+            foreach ($rows as $row) {
+                $height += max(array_map('count', $bodyCells($row))) * $leading + 10;
+                if ($height > $pageRoom) break;
+            }
+            if ($height <= $pageRoom) $reserved = max($reserved, $height);
+        }
+        if ($this->y - $reserved < self::BOTTOM) {
             $this->newPage();
         }
         $this->sectionHeading($title);
@@ -123,16 +147,7 @@ final class ReportPdf
             $this->row($empty, [self::TABLE_WIDTH], $size, $leading, 0, 1, '0.98 0.99 1');
         }
         foreach ($rows as $index => $row) {
-            $values = [];
-            foreach ($headers as $column => $_) {
-                $value = $row[$column] ?? null;
-                $format = $formats[$column] ?? '';
-                if ($summary && $column === 1 && in_array($row[2] ?? '', ['USD','RMB'], true)) {
-                    $format = 'decimal';
-                }
-                $values[] = $this->format($value, $format);
-            }
-            $cells = $this->cells($values, $widths, $size);
+            $cells = $bodyCells($row);
             $lineCount = max(array_map('count', $cells));
             $background = $index % 2 ? '0.97 0.98 0.99' : '1 1 1';
             $offset = 0;
