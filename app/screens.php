@@ -7,17 +7,12 @@ function render_login(string $error): void
     <header class="login-bar"><div class="brand"><?=logo()?></div><?php language_picker(); ?></header>
     <main class="login-main">
       <div class="login-card">
-        <div class="login-cover">
-          <div class="cover-copy">
-            <p class="eyeline"><i></i><?=tx('项目进度工作台','Project workspace')?></p>
-            <h1><?=tx('小翼带着<span lang="en">AuraVigor</span><br>杀进美国了','Xiaoyi takes<br>AuraVigor to America')?></h1>
-            <div class="cover-channels">TikTok<span>/</span><?=tx('亚马逊','Amazon')?><span>/</span><?=tx('独立站','Web store')?><span>/</span><?=tx('社媒','Social media')?></div>
-          </div>
-          <div class="cover-art"></div>
+        <div class="login-cover" aria-hidden="true">
+          <img src="login-cover.webp" alt="" width="436" height="561">
         </div>
         <div class="login-form-area">
           <div class="sign-icon"><?=icon('lock',23)?></div>
-          <h2><?=tx('登录工作台','Sign in')?></h2>
+          <h1><?=tx('登录工作台','Sign in')?></h1>
           <?php if ($error!==''): ?><p class="alert" role="alert"><?=h($error)?></p><?php endif; ?>
           <form method="post" action="?p=login" class="login-form">
             <?=csrf_field()?><input type="hidden" name="action" value="login">

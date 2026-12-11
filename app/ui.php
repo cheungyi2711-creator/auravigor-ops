@@ -84,9 +84,8 @@ function icon(string $name, int $size=20): string
 
 function logo(bool $workspace = false): string
 {
-    $mark = $workspace
-        ? '<span class="brand-mark brand-mark-photo" aria-hidden="true"><img src="?p=workspace-photo" alt="" width="41" height="41"></span>'
-        : '<span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none"><path d="M5 26 18 8h7L12 28l-7 3Z" fill="#fff"/><path d="m18 27 9-14 8 15H24l-3-5-3 4Z" fill="#83ead0"/></svg></span>';
+    $src = $workspace ? '?p=workspace-photo' : 'login-logo.webp';
+    $mark = '<span class="brand-mark brand-mark-photo" aria-hidden="true"><img src="'.$src.'" alt="" width="41" height="41"></span>';
     return $mark.'<span class="brand-type">AuraVigor<span>'.tx('运营工作台','Operations desk').'</span></span>';
 }
 
@@ -104,7 +103,7 @@ function language_picker(): void
 
 function html_start(string $title, bool $showBanner = false): void
 {
-    echo '<!doctype html><html lang="'.(lang_en()?'en':'zh-CN').'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="color-scheme" content="light"><title>'.h($title).' · AuraVigor</title><link rel="icon" href="brand.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css?v=12">';
+    echo '<!doctype html><html lang="'.(lang_en()?'en':'zh-CN').'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="color-scheme" content="light"><title>'.h($title).' · AuraVigor</title><link rel="icon" href="brand.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css?v=13">';
     if ($showBanner) echo '<link rel="stylesheet" href="banner.css?v=2">';
     echo '<script defer src="app.js?v=5"></script></head><body>';
 }
