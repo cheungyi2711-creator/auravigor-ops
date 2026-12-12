@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+const REIMBURSEMENT_PAGE_SIZE = 25;
+
 function reimbursement_init(): void
 {
     static $ready=false;
@@ -8,8 +10,13 @@ function reimbursement_init(): void
     require_once __DIR__.'/creator-work.php';
     creator_init();
     $schema="SELECT name FROM pragma_table_info('op_reimbursements')";
-    $links=['account_id'=>'op_accounts','source_collaboration_id'=>'op_creator_collaborations'];
-    if (array_diff(array_keys($links),array_column(rec_all($schema),'name'))) {
+    $additions=[
+        'account_id'=>'INTEGER REFERENCES op_accounts(id)',
+        'source_collaboration_id'=>'INTEGER REFERENCES op_creator_collaborations(id)',
+        'registered_at'=>'TEXT',
+        'reimbursed_at'=>'TEXT',
+    ];
+    if (array_diff(array_keys($additions),array_column(rec_all($schema),'name'))) {
         $db=db();
         $db->exec('BEGIN IMMEDIATE');
         try {
@@ -26,12 +33,14 @@ CREATE TABLE IF NOT EXISTS op_reimbursements (
     amount_cents INTEGER NOT NULL CHECK(typeof(amount_cents)='integer' AND amount_cents>0),
     currency TEXT NOT NULL CHECK(currency IN ('CNY','USD')),
     reimbursed_day TEXT CHECK(reimbursed_day IS NULL OR reimbursed_day>=day),
+    registered_at TEXT,
+    reimbursed_at TEXT,
     ver INTEGER NOT NULL
 );
 SQL);
             $columns=array_flip(array_column(rec_all($schema),'name'));
-            foreach (array_diff_key($links,$columns) as $column=>$table) {
-                $db->exec("ALTER TABLE op_reimbursements ADD COLUMN $column INTEGER REFERENCES $table(id)");
+            foreach (array_diff_key($additions,$columns) as $column=>$definition) {
+                $db->exec("ALTER TABLE op_reimbursements ADD COLUMN $column $definition");
             }
             $db->exec('CREATE UNIQUE INDEX IF NOT EXISTS op_reimbursements_creator_source
                 ON op_reimbursements(source_collaboration_id) WHERE source_collaboration_id IS NOT NULL');
@@ -80,7 +89,7 @@ function reimbursement_scope(): array
     return $filters;
 }
 
-function reimbursement_where(array $filters): array
+function reimbursement_where(array $filters,string $prefix=' WHERE '): array
 {
     $conditions=[];
     $params=[];
@@ -99,12 +108,13 @@ function reimbursement_where(array $filters): array
         $conditions[]='account_id=?';
         $params[]=$filters['account'];
     }
-    return [$conditions ? ' WHERE '.implode(' AND ',$conditions) : '',$params];
+    return [$conditions ? $prefix.implode(' AND ',$conditions) : '',$params];
 }
 
 function reimbursement_records_sql(): string
 {
-    return "SELECT id,day,channel_id,account_id,source_collaboration_id,category,title,amount_cents,currency,reimbursed_day,ver,
+    return "SELECT id,day,channel_id,account_id,source_collaboration_id,category,title,amount_cents,currency,
+        reimbursed_day,registered_at,reimbursed_at,ver,
         CASE WHEN reimbursed_day IS NULL THEN 'pending' ELSE 'reimbursed' END status FROM op_reimbursements";
 }
 
@@ -180,10 +190,10 @@ function reimbursement_sync_creator(int $collaborationId,bool $newFee,?int $prev
     $title=$record['creator'];
     if (!$entry) {
         db()->prepare("INSERT INTO op_reimbursements
-            (request_key,day,channel_id,account_id,source_collaboration_id,category,title,amount_cents,currency,ver)
-            VALUES(?,?,?,?,?,'达人视频',?,?,'USD',?)")
+            (request_key,day,channel_id,account_id,source_collaboration_id,category,title,amount_cents,currency,registered_at,ver)
+            VALUES(?,?,?,?,?,'达人视频',?,?,'USD',?,?)")
             ->execute([bin2hex(random_bytes(16)),$day,$record['channel_id'],$record['account_id'],$collaborationId,
-                $title,$amount,random_int(1,PHP_INT_MAX)]);
+                $title,$amount,date('Y-m-d H:i:s'),random_int(1,PHP_INT_MAX)]);
         return;
     }
     $amountOrDateChanged=$entry['day']!==$day || (int)$entry['amount_cents']!==$amount;
@@ -224,36 +234,76 @@ function reimbursement_fields(): array
     return [$day,$channel,$category,$title,$amount,$currency];
 }
 
-function reimbursement_paid_day(array $record,string $expenseDay,bool $statusOnly): ?string
+function reimbursement_paid_day(array $record,string $expenseDay,bool $statusOnly,string $today): ?string
 {
     $status=$statusOnly || array_key_exists('status',$_POST) ? reimbursement_input(
         'status',tx('报销状态','Reimbursement status'),'enum',true,['pending'=>true,'reimbursed'=>true]
     ) : $record['status'];
     if ($status==='pending') return null;
     $entered=$statusOnly ? '' : reimbursement_date('reimbursed_day',tx('报销日期','Reimbursement date'),false);
-    $paidDay=$entered!=='' ? $entered : ($record['reimbursed_day']??date('Y-m-d'));
+    $paidDay=$entered!=='' ? $entered : ($record['reimbursed_day']??$today);
     if ($paidDay<$expenseDay) throw new DomainException(tx('报销日期应为支出当天或之后。','The reimbursement date must be on or after the expense date.'));
     return $paidDay;
+}
+
+function reimbursement_paid_time(array $record,?string $paidDay,string $now): ?string
+{
+    if ($paidDay===null) return null;
+    return $record['reimbursed_day']===null ? $now : $record['reimbursed_at'];
+}
+
+function reimbursement_batch_mark(array $filters,string $now): int
+{
+    $selected=$_POST['selected']??[];
+    if (!is_array($selected) || !array_is_list($selected) || !$selected || count($selected)>REIMBURSEMENT_PAGE_SIZE) {
+        throw new DomainException(tx('请选择当前页的待报销记录。','Select pending expenses on the current page.'));
+    }
+    $versions=[];
+    foreach ($selected as $token) {
+        if (!is_string($token) || !preg_match('/^([1-9][0-9]*):([1-9][0-9]*)$/D',$token,$parts)
+            || (string)(int)$parts[1]!==$parts[1] || isset($versions[(int)$parts[1]])) {
+            throw new DomainException(tx('所选记录无效，请刷新后重新勾选。','The selection is invalid. Refresh and select the expenses again.'));
+        }
+        $versions[(int)$parts[1]]=$parts[2];
+    }
+    $today=substr($now,0,10);
+    [$scope,$params]=reimbursement_where($filters,' AND ');
+    $mark=db()->prepare('UPDATE op_reimbursements SET reimbursed_day=?,reimbursed_at=?,ver=?
+        WHERE id=? AND ver=? AND reimbursed_day IS NULL AND day<=?'.$scope);
+    foreach ($versions as $id=>$version) {
+        $mark->execute([$today,$now,random_int(1,PHP_INT_MAX),$id,$version,$today,...$params]);
+        if ($mark->rowCount()!==1) {
+            throw new DomainException(tx('有记录已变更或不在当前筛选范围内，请刷新后重新勾选。',
+                'An expense changed or is outside the current filters. Refresh and select the expenses again.'));
+        }
+    }
+    return count($versions);
 }
 
 function reimbursement_post(): void
 {
     reimbursement_init();
     $action=$_POST['record_action']??'';
-    if (!in_array($action,['add','edit','delete','status'],true)) {
+    if (!in_array($action,['add','edit','delete','status','batch-reimburse'],true)) {
         throw new DomainException(tx('操作无效。','Invalid action.'));
     }
+    $filters=reimbursement_scope();
+    $notice=['saved'=>$action];
     $db=db();
     $db->exec('BEGIN IMMEDIATE');
     try {
-        if ($action==='add') {
+        $now=date('Y-m-d H:i:s');
+        $today=substr($now,0,10);
+        if ($action==='batch-reimburse') {
+            $notice=['saved'=>'batch','updated'=>reimbursement_batch_mark($filters,$now)];
+        } elseif ($action==='add') {
             $key=$_POST['request_key']??'';
             if (!is_string($key) || !preg_match('/^[0-9a-f]{32}$/D',$key)) {
                 throw new DomainException(tx('请重新打开新增表单。','Reopen the new expense form.'));
             }
-            $db->prepare('INSERT INTO op_reimbursements(request_key,day,channel_id,category,title,amount_cents,currency,ver)
-                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING')
-                ->execute([$key,...reimbursement_fields(),random_int(1,PHP_INT_MAX)]);
+            $db->prepare('INSERT INTO op_reimbursements(request_key,day,channel_id,category,title,amount_cents,currency,registered_at,ver)
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING')
+                ->execute([$key,...reimbursement_fields(),$now,random_int(1,PHP_INT_MAX)]);
         } else {
             $id=rec_unsigned($_POST['rid']??'');
             $version=$_POST['ver']??null;
@@ -267,15 +317,15 @@ function reimbursement_post(): void
             if ($action==='delete') {
                 $db->prepare('DELETE FROM op_reimbursements WHERE id=?')->execute([$id]);
             } elseif ($action==='status') {
-                $paidDay=reimbursement_paid_day($record,$record['day'],true);
-                $db->prepare('UPDATE op_reimbursements SET reimbursed_day=?,ver=? WHERE id=?')
-                    ->execute([$paidDay,random_int(1,PHP_INT_MAX),$id]);
+                $paidDay=reimbursement_paid_day($record,$record['day'],true,$today);
+                $db->prepare('UPDATE op_reimbursements SET reimbursed_day=?,reimbursed_at=?,ver=? WHERE id=?')
+                    ->execute([$paidDay,reimbursement_paid_time($record,$paidDay,$now),random_int(1,PHP_INT_MAX),$id]);
             } else {
                 $fields=reimbursement_fields();
-                $paidDay=reimbursement_paid_day($record,$fields[0],false);
+                $paidDay=reimbursement_paid_day($record,$fields[0],false,$today);
                 $db->prepare('UPDATE op_reimbursements SET day=?,channel_id=?,category=?,title=?,amount_cents=?,
-                    currency=?,reimbursed_day=?,ver=? WHERE id=?')
-                    ->execute([...$fields,$paidDay,random_int(1,PHP_INT_MAX),$id]);
+                    currency=?,reimbursed_day=?,reimbursed_at=?,ver=? WHERE id=?')
+                    ->execute([...$fields,$paidDay,reimbursement_paid_time($record,$paidDay,$now),random_int(1,PHP_INT_MAX),$id]);
             }
         }
         $db->exec('COMMIT');
@@ -283,10 +333,9 @@ function reimbursement_post(): void
         $db->exec('ROLLBACK');
         throw $error;
     }
-    $filters=reimbursement_scope();
     $page=rec_unsigned($_GET['pg']??'');
     if ($page>1) $filters['pg']=$page;
-    header('Location: '.rec_url('reimbursements',$filters+['saved'=>$action]),true,303);
+    header('Location: '.rec_url('reimbursements',$filters+$notice),true,303);
     exit;
 }
 

@@ -29,11 +29,13 @@ function reimbursement_page(): void
         reimbursement_form_view($query,$channels);
         return;
     }
+    $updated=rec_unsigned($_GET['updated']??'');
     $notice=match ($_GET['saved']??'') {
         'add'=>tx('支出已登记为待报销。','Expense recorded as pending.'),
         'edit'=>tx('报销记录已更新。','Reimbursement updated.'),
         'delete'=>tx('报销记录已删除。','Reimbursement deleted.'),
         'status'=>tx('报销状态已更新。','Reimbursement status updated.'),
+        'batch'=>tx('已将 '.$updated.' 笔设为已报销。',$updated.($updated===1?' expense marked reimbursed.':' expenses marked reimbursed.')),
         default=>'',
     };
     if ($notice!=='') echo '<p class="record-notice" role="status">'.h($notice).'</p>';
@@ -74,12 +76,14 @@ function reimbursement_list_view(array $filters,array $channels,array $shops): v
 {
     $statuses=reimbursement_status_labels();
     $total=reimbursement_count($filters);
-    $limit=25;
+    $limit=REIMBURSEMENT_PAGE_SIZE;
     $last=max(1,(int)ceil($total/$limit));
     $page=max(1,min($last,rec_unsigned($_GET['pg']??'')));
     $query=$page>1 ? $filters+['pg'=>$page] : $filters;
     $projectOnly=array_diff_key($query,['account'=>true]);
     $rows=reimbursement_list($filters,$limit,($page-1)*$limit);
+    $canBatch=in_array('pending',array_column($rows,'status'),true);
+    $checked=($_POST['record_action']??null)==='batch-reimburse' && is_array($_POST['selected']??null) ? $_POST['selected'] : [];
     $tiktokChannel=0;
     foreach (workspace_channels() as $channel) {
         if ($channel['code']==='tiktok') {
@@ -127,6 +131,15 @@ function reimbursement_list_view(array $filters,array $channels,array $shops): v
           <button class="record-button secondary" type="submit"><?=tx('筛选','Filter')?></button>
           <?php if ($filters) echo rec_link('reimbursements',tx('清除筛选','Clear filters')); ?>
         </form>
+        <?php if ($canBatch): ?>
+          <form id="reimbursement-batch" class="row-actions" method="post" action="<?=h(rec_url('reimbursements',$query))?>">
+            <?=csrf_field()?>
+            <input type="hidden" name="record_action" value="batch-reimburse">
+            <span class="muted" role="status" data-reimbursement-count="<?=h(tx('已选 {count} 笔','{count} selected'))?>" hidden></span>
+            <button type="button" class="record-button secondary" data-reimbursement-clear hidden><?=tx('取消勾选','Clear selection')?></button>
+            <button type="submit" class="btn btn-primary"><?=tx('批量标记已报销','Mark selected reimbursed')?></button>
+          </form>
+        <?php endif; ?>
       </div>
       <?php if (!$rows): ?>
         <div class="record-empty"><strong><?=h($filters?tx('没有符合筛选条件的记录。','No reimbursements match these filters.'):tx('暂无报销记录。','No reimbursements yet.'))?></strong></div>
@@ -134,12 +147,22 @@ function reimbursement_list_view(array $filters,array $channels,array $shops): v
         <div class="record-table-wrap">
           <table class="record-table">
             <thead><tr>
+              <?php if ($canBatch): ?>
+                <th scope="col">
+                  <input type="checkbox" form="reimbursement-batch" data-reimbursement-select-all
+                         aria-label="<?=h(tx('全选本页待报销记录','Select all pending expenses on this page'))?>"
+                         title="<?=h(tx('全选本页待报销记录','Select all pending expenses on this page'))?>" hidden>
+                  <?=tx('选择','Select')?>
+                </th>
+              <?php endif; ?>
               <th scope="col"><?=tx('支出日期','Expense date')?></th>
+              <th scope="col" title="<?=h(tx('北京时间','Beijing time'))?>"><?=tx('登记时间','Registered at')?></th>
               <th scope="col"><?=tx('支出名称','Expense name')?></th>
               <th scope="col"><?=tx('项目','Project')?></th>
               <th scope="col"><?=tx('类别','Category')?></th>
               <th scope="col"><?=tx('金额','Amount')?></th>
               <th scope="col"><?=tx('报销状态','Reimbursement status')?></th>
+              <th scope="col" title="<?=h(tx('北京时间','Beijing time'))?>"><?=tx('标记报销时间','Marked reimbursed at')?></th>
               <th scope="col"><?=tx('操作','Actions')?></th>
             </tr></thead>
             <tbody>
@@ -147,9 +170,24 @@ function reimbursement_list_view(array $filters,array $channels,array $shops): v
                   $reimbursed=$row['status']==='reimbursed';
                   $nextStatus=$reimbursed?'pending':'reimbursed';
                   $shop=$shops[(int)($row['account_id']??0)]??null;
-                  $automatic=!empty($row['source_collaboration_id']); ?>
+                  $automatic=!empty($row['source_collaboration_id']);
+                  $registeredAt=$row['registered_at']??null;
+                  $markedAt=$reimbursed?($row['reimbursed_at']??null):null;
+                  $paidDay=$row['reimbursed_day']??null;
+                  $selection=$row['id'].':'.$row['ver']; ?>
                 <tr>
+                  <?php if ($canBatch): ?>
+                    <td><?php if (!$reimbursed): ?>
+                      <input type="checkbox" name="selected[]" value="<?=h($selection)?>" form="reimbursement-batch"
+                             data-reimbursement-select-row aria-label="<?=h(tx('选择 ','Select ').$row['title'])?>"<?=in_array($selection,$checked,true)?' checked':''?>>
+                    <?php endif; ?></td>
+                  <?php endif; ?>
                   <td><?=h($row['day'])?></td>
+                  <td>
+                    <?php if ($registeredAt): ?>
+                      <time datetime="<?=h(str_replace(' ','T',$registeredAt).'+08:00')?>"><?=h($registeredAt)?></time>
+                    <?php else: ?>—<?php endif; ?>
+                  </td>
                   <td><?=h($row['title'])?></td>
                   <td>
                     <?=h($channels[(int)$row['channel_id']]??'—')?>
@@ -159,7 +197,16 @@ function reimbursement_list_view(array $filters,array $channels,array $shops): v
                   <td><?=h(reimbursement_amount_text((int)$row['amount_cents'],$row['currency']).' '.$row['currency'])?></td>
                   <td>
                     <span class="record-chip<?=$reimbursed?' done':''?>"><?=h($statuses[$row['status']])?></span>
-                    <?php if (!empty($row['reimbursed_day'])): ?><div class="muted"><?=h($row['reimbursed_day'])?></div><?php endif; ?>
+                    <?php if ($markedAt && $paidDay && substr($markedAt,0,10)!==$paidDay): ?>
+                      <div class="muted"><?=tx('报销日期','Reimbursement date')?> <time datetime="<?=h($paidDay)?>"><?=h($paidDay)?></time></div>
+                    <?php endif; ?>
+                  </td>
+                  <td>
+                    <?php if ($markedAt): ?>
+                      <time datetime="<?=h(str_replace(' ','T',$markedAt).'+08:00')?>"><?=h($markedAt)?></time>
+                    <?php elseif ($reimbursed && $paidDay): ?>
+                      <span class="muted"><?=tx('原报销日期','Original reimbursement date')?> <time datetime="<?=h($paidDay)?>"><?=h($paidDay)?></time></span>
+                    <?php else: ?>—<?php endif; ?>
                   </td>
                   <td>
                     <div class="row-actions">
@@ -300,6 +347,7 @@ function reimbursement_form_view(array $query,array $channels,array $row=[]): vo
             <label class="field" data-visible-when="status=reimbursed"<?=$values['status']==='reimbursed'?'':' hidden'?>>
               <?=tx('报销日期','Reimbursement date')?>
               <input name="reimbursed_day" type="date" min="1900-01-01" max="<?=h($today)?>" value="<?=h($values['reimbursed_day'])?>">
+              <small><?=tx('可指定实际报销日期，系统另记标记时间。','You can choose the reimbursement date. Marking time is recorded separately.')?></small>
             </label>
           <?php endif; ?>
         </div>

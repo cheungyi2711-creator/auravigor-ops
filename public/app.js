@@ -51,6 +51,37 @@ for (const form of document.querySelectorAll('[data-product-upload]')) {
     update();
 }
 
+const reimbursementBatch = document.getElementById('reimbursement-batch');
+if (reimbursementBatch) {
+    const controls = Array.from(reimbursementBatch.elements);
+    const rows = controls.filter(control => control.hasAttribute('data-reimbursement-select-row'));
+    const selectAll = controls.find(control => control.hasAttribute('data-reimbursement-select-all'));
+    const clear = reimbursementBatch.querySelector('[data-reimbursement-clear]');
+    const status = reimbursementBatch.querySelector('[data-reimbursement-count]');
+    const submit = reimbursementBatch.querySelector('button[type="submit"]');
+    const updateSelection = () => {
+        const selected = rows.filter(row => row.checked).length;
+        submit.disabled = selected === 0;
+        clear.hidden = selected === 0;
+        selectAll.checked = selected === rows.length;
+        selectAll.indeterminate = selected > 0 && selected < rows.length;
+        status.textContent = status.dataset.reimbursementCount.replace('{count}', String(selected));
+    };
+    const markSelection = checked => {
+        for (const row of rows) row.checked = checked;
+        updateSelection();
+    };
+    selectAll.hidden = false;
+    status.hidden = false;
+    selectAll.addEventListener('change', () => markSelection(selectAll.checked));
+    clear.addEventListener('click', () => {
+        markSelection(false);
+        selectAll.focus();
+    });
+    for (const row of rows) row.addEventListener('change', updateSelection);
+    updateSelection();
+}
+
 for (const form of document.querySelectorAll('[data-tiktok-daily-form]')) {
     const submit = form.querySelector('button[type="submit"]');
     const status = form.querySelector('[data-daily-validation]');
