@@ -420,17 +420,30 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
     $collaborationScope = "FROM op_creator_collaborations r JOIN op_accounts a ON a.id=r.account_id
         JOIN op_creators c ON c.id=r.creator_id AND c.account_id=r.account_id LEFT JOIN op_products p ON p.id=r.product_id
         WHERE $scope";
-    $collaborations = rec_all("SELECT a.name account,r.created_day,c.name creator,p.name product,r.fee_cents,r.shipped
+    $collaborations = rec_all("SELECT a.name account,r.created_day,c.name creator,p.name product,r.fee_cents,r.fee_currency,r.shipped
         $collaborationScope AND r.created_day>=? AND r.created_day<? ORDER BY r.created_day,a.name,r.id",$periodParams);
-    $creatorFees = report_sum($collaborations,'fee_cents');
-    foreach ($collaborations as &$row) {
-        $row['fee_cents'] = $row['fee_cents'] === null ? null : $row['fee_cents']/100;
-        $row['shipped'] = $row['product'] === null ? null : ((int)$row['shipped'] === 1 ? tx('已寄样','Shipped') : tx('未寄样','Not shipped'));
+    $creatorFees = ['USD'=>0,'CNY'=>0];
+    foreach ($collaborations as $row) $creatorFees[$row['fee_currency']] += (int)$row['fee_cents'];
+    $creatorFees = array_filter($creatorFees) ?: ['USD'=>0];
+    $feeUnits = ['USD'=>'USD','CNY'=>'RMB'];
+    $feeHeaders = ['USD'=>tx('合作费用（USD）','Fee (USD)'),'CNY'=>tx('合作费用（RMB）','Fee (RMB)')];
+    $headers = [$accountHeader,tx('合作登记日期','Collaboration date'),tx('达人','Creator'),tx('寄样商品','Sample product')];
+    $formats = [1=>'date'];
+    foreach ($creatorFees as $currency=>$_) {
+        $formats[count($headers)] = strtolower($feeUnits[$currency]);
+        $headers[] = $feeHeaders[$currency];
     }
-    unset($row);
-    $sections[] = report_section(tx('达人合作明细','Creator collaborations'),
-        [$accountHeader,tx('合作登记日期','Collaboration date'),tx('达人','Creator'),tx('寄样商品','Sample product'),
-            tx('合作费用（USD）','Fee (USD)'),tx('寄样状态','Sample status')],$collaborations,[1=>'date',4=>'usd']);
+    $headers[] = tx('寄样状态','Sample status');
+    $collaborationRows = [];
+    foreach ($collaborations as $row) {
+        $values = [$row['account'],$row['created_day'],$row['creator'],$row['product']];
+        foreach ($creatorFees as $currency=>$_) {
+            $values[] = $row['fee_currency']===$currency && $row['fee_cents']!==null ? $row['fee_cents']/100 : null;
+        }
+        $values[] = $row['product'] === null ? null : ((int)$row['shipped'] === 1 ? tx('已寄样','Shipped') : tx('未寄样','Not shipped'));
+        $collaborationRows[] = $values;
+    }
+    $sections[] = report_section(tx('达人合作明细','Creator collaborations'),$headers,$collaborationRows,$formats);
 
     $recoveries = rec_all("SELECT a.name account,r.recovered_day,r.created_day,c.name creator,p.name product,r.videos,a.id account_id
         $collaborationScope AND r.recovered_day>=? AND r.recovered_day<?
@@ -441,7 +454,12 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
     $summary[] = [tx('本期达人发布视频','Creator videos published in period'),report_total_with_daily($recoveries,$daily,'videos','recovered_videos','recovered_day'),tx('条','videos')];
     foreach ($recoveries as &$row) unset($row['account_id']);
     unset($row);
-    $summary[] = [tx('本期达人合作费用','Creator collaboration fees in period'),$creatorFees/100,'USD'];
+    foreach ($creatorFees as $currency=>$cents) {
+        $label = tx('本期达人合作费用','Creator collaboration fees in period');
+        $unit = $feeUnits[$currency];
+        if (count($creatorFees)>1) $label .= tx('（'.$unit.'）',' ('.$unit.')');
+        $summary[] = [$label,$cents/100,$unit];
+    }
     $sections[] = report_section(tx('达人发布视频明细','Creator video publishing details'),
         [$accountHeader,tx('发布日期','Publication date'),tx('合作登记日期','Collaboration date'),tx('达人','Creator'),
             tx('寄样商品','Sample product'),tx('发布数量','Videos published')],$recoveries,[1=>'date',2=>'date',5=>'int'],

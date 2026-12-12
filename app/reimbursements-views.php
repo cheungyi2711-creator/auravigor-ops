@@ -16,8 +16,8 @@ function reimbursement_page(): void
             http_response_code(404);
             echo '<div class="record-empty"><strong>'.h(tx('找不到这条报销记录。','This reimbursement could not be found.')).'</strong>'.
                 rec_link('reimbursements',tx('返回报销台账','Back to reimbursements'),$query).'</div>';
-        } elseif (!empty($row['source_collaboration_id'])) {
-            reimbursement_creator_source_view($query,$row);
+        } elseif (reimbursement_is_linked($row)) {
+            reimbursement_source_view($query,$row);
         } elseif ($mode==='remove') {
             reimbursement_delete_view($query,$row);
         } else {
@@ -170,7 +170,7 @@ function reimbursement_list_view(array $filters,array $channels,array $shops): v
                   $reimbursed=$row['status']==='reimbursed';
                   $nextStatus=$reimbursed?'pending':'reimbursed';
                   $shop=$shops[(int)($row['account_id']??0)]??null;
-                  $automatic=!empty($row['source_collaboration_id']);
+                  $automatic=reimbursement_is_linked($row);
                   $registeredAt=$row['registered_at']??null;
                   $markedAt=$reimbursed?($row['reimbursed_at']??null):null;
                   $paidDay=$row['reimbursed_day']??null;
@@ -218,7 +218,7 @@ function reimbursement_list_view(array $filters,array $channels,array $shops): v
                         <button class="record-button secondary" type="submit" name="status" value="<?=h($nextStatus)?>"><?=h($reimbursed?tx('转为待报销','Move to pending'):tx('标记已报销','Mark reimbursed'))?></button>
                       </form>
                       <?php if ($automatic): ?>
-                        <?=reimbursement_creator_source_link($row)?>
+                        <?=reimbursement_source_link($row)?>
                       <?php else: ?>
                         <?=rec_link('reimbursements',tx('编辑','Edit'),$query+['edit'=>$row['id']])?>
                         <?=rec_link('reimbursements',tx('删除','Delete'),$query+['remove'=>$row['id']],'record-danger')?>
@@ -241,23 +241,31 @@ function reimbursement_list_view(array $filters,array $channels,array $shops): v
     <?php
 }
 
-function reimbursement_creator_source_link(array $row): string
+function reimbursement_source_link(array $row): string
 {
+    if (!empty($row['source_editor_id'])) {
+        return rec_link('editors',tx('查看剪辑付款','View editing payment'),[
+            'day'=>$row['day'],'payment'=>$row['source_editor_id'],
+        ]);
+    }
     return rec_link('outreach',tx('查看达人记录','Open creator record'),[
         'channel'=>$row['channel_id'],'account'=>$row['account_id'],'edit'=>$row['source_collaboration_id'],
     ]);
 }
 
-function reimbursement_creator_source_view(array $query,array $row): void
+function reimbursement_source_view(array $query,array $row): void
 {
+    $sourceMessage=!empty($row['source_editor_id'])
+        ? tx('这笔支出来自剪辑付款。请前往原付款记录修改金额或删除。','This expense comes from an editing payment. Open the source payment to update the amount or delete it.')
+        : tx('这笔支出来自达人记录。请前往原记录修改金额或删除。','This expense comes from a creator record. Open the source to update the amount or delete it.');
     ?>
     <section class="record-panel">
       <div class="panel-head"><h2><?=h($row['title'])?></h2></div>
       <p class="record-hint"><?=h($row['status']==='reimbursed'
-          ? tx('这笔达人费用已报销。更正金额或删除前，请先在报销表转回待报销。','This creator fee was reimbursed. Move it to pending before correcting the amount or deleting it.')
-          : tx('这笔支出来自达人记录。请前往原记录修改金额或删除。','This expense comes from a creator record. Open the source to update the amount or delete it.'))?></p>
+          ? tx('这笔费用已报销。更正金额或删除前，请先在报销表转回待报销。','This expense was reimbursed. Move it to pending before correcting the amount or deleting it.')
+          : $sourceMessage)?></p>
       <div class="row-actions">
-        <?=reimbursement_creator_source_link($row)?>
+        <?=reimbursement_source_link($row)?>
         <?=rec_link('reimbursements',tx('返回报销台账','Back to reimbursements'),$query,'record-button secondary')?>
       </div>
     </section>

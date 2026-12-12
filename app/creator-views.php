@@ -367,13 +367,17 @@ function creator_followup_list(array $scope): void
         <div class="record-empty"><strong><?=h(tx('暂无合作跟进记录','No collaborations yet'))?></strong></div>
       <?php else: ?>
         <div class="record-table-wrap"><table class="record-table"><thead><tr>
-          <?php foreach ([tx('登记日期','Date added'),tx('达人名称','Creator name'),tx('付费（USD）','Payment (USD)'),tx('寄样产品','Sample product'),
+          <?php foreach ([tx('登记日期','Date added'),tx('达人名称','Creator name'),tx('合作费用','Collaboration fee'),tx('寄样产品','Sample product'),
               tx('寄样状态','Sample status'),tx('视频发布日期','Video publication date'),tx('发布数量','Videos published'),tx('操作','Actions')] as $label): ?>
             <th><?=h($label)?></th>
           <?php endforeach; ?>
         </tr></thead><tbody>
-        <?php foreach ($rows as $row): ?>
-          <tr><td><?=h($row['created_day'])?></td><td><?=h($row['creator_name'])?></td><td><?=h($row['fee_cents']!==null?rec_cash((int)$row['fee_cents']):creator_payment_choices()['no'])?></td>
+        <?php foreach ($rows as $row):
+            $currency=$row['fee_currency']??'USD';
+            $payment=$row['fee_cents']!==null
+                ? rec_cash((int)$row['fee_cents'],$currency==='CNY'?'¥':'$').' '.$currency
+                : creator_payment_choices()['no']; ?>
+          <tr><td><?=h($row['created_day'])?></td><td><?=h($row['creator_name'])?></td><td><?=h($payment)?></td>
             <td><?=h($row['product_name']??'—')?></td><td><?=h($row['product_id']===null?'—':creator_shipment_choices()[$row['shipped']?'yes':'no'])?></td>
             <td><?=h($row['product_id']===null?'—':($row['recovered_day']??creator_return_choices()['no']))?></td>
             <td><?=h($row['product_id']===null?'—':$row['videos'])?></td><td><div class="row-actions">
@@ -395,6 +399,7 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
     $products=creator_products($scope,$account);
     $paid=$_POST['paid']??(isset($row['fee_cents'])?'yes':'no');
     $fee=creator_saved_value('fee_cents',[],isset($row['fee_cents'])?number_format($row['fee_cents']/100,2,'.',''):'');
+    $currency=creator_saved_value('fee_currency',$row,'USD');
     $product=rec_unsigned(creator_saved_value('product_id',$row));
     $shipped=$_POST['shipped']??(!empty($row['shipped'])?'yes':'no');
     $published=$_POST['recovered']??(isset($row['recovered_day'])?'yes':'no');
@@ -416,7 +421,13 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
             <?php creator_control('creator_id',tx('达人','Creator'),'account',creator_saved_value('creator_id',$row),true,$names); ?>
             <?php creator_control('paid',tx('是否付费','Payment'),'enum',$paid,true,creator_payment_choices()); ?>
             <div class="field" data-visible-when="paid=yes" <?=$paid==='yes'?'':'hidden'?>>
-              <label for="f-fee_cents"><?=h(tx('付费金额（USD）','Payment amount (USD)'))?></label>
+              <label for="f-fee_currency"><?=tx('付费币种','Payment currency')?></label>
+              <select name="fee_currency" id="f-fee_currency" data-required-when-visible <?=$paid==='yes'?'required':''?>>
+                <?php foreach (creator_fee_currencies() as $code=>$label): ?><option value="<?=h($code)?>"<?=$currency===$code?' selected':''?>><?=h($label)?></option><?php endforeach; ?>
+              </select>
+            </div>
+            <div class="field" data-visible-when="paid=yes" <?=$paid==='yes'?'':'hidden'?>>
+              <label for="f-fee_cents"><?=tx('付费金额','Payment amount')?></label>
               <input type="number" min="0.01" max="9999999.99" step="0.01" inputmode="decimal"
                 name="fee_cents" id="f-fee_cents" value="<?=h(is_scalar($fee)?$fee:'')?>" data-required-when-visible <?=$paid==='yes'?'required':''?>>
             </div>

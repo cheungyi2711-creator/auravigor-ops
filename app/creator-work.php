@@ -7,7 +7,8 @@ function creator_init(): void
     if ($ready) return;
     records_init();
     $check="SELECT 1 FROM sqlite_master WHERE type='table' AND name='op_creator_collaborations'";
-    if (rec_scalar($check)) {
+    $hasCurrency="SELECT 1 FROM pragma_table_info('op_creator_collaborations') WHERE name='fee_currency'";
+    if (rec_scalar($hasCurrency)) {
         $ready=true;
         return;
     }
@@ -31,6 +32,7 @@ CREATE TABLE op_creator_collaborations (
     product_id INTEGER REFERENCES op_products(id),
     created_day TEXT NOT NULL,
     fee_cents INTEGER CHECK (fee_cents>0),
+    fee_currency TEXT NOT NULL DEFAULT 'USD' CHECK (fee_currency IN ('USD','CNY')),
     shipped INTEGER NOT NULL DEFAULT 0 CHECK (shipped IN (0,1)),
     recovered_day TEXT,
     videos INTEGER NOT NULL DEFAULT 0 CHECK (videos>=0),
@@ -45,6 +47,10 @@ CREATE INDEX op_creator_work_product ON op_creator_collaborations(product_id);
 CREATE INDEX op_creator_work_listing ON op_creator_collaborations(account_id,id DESC);
 CREATE INDEX op_creator_work_returns ON op_creator_collaborations(account_id,recovered_day) WHERE recovered_day IS NOT NULL;
 SQL);
+        }
+        if (!rec_scalar($hasCurrency)) {
+            $db->exec("ALTER TABLE op_creator_collaborations ADD COLUMN fee_currency
+                TEXT NOT NULL DEFAULT 'USD' CHECK (fee_currency IN ('USD','CNY'))");
         }
         $db->exec('COMMIT');
         $ready=true;
@@ -77,6 +83,11 @@ function creator_context(string $page): array
 function creator_field(string $key,string $type,string $label,bool $required=true,array $choices=[]): mixed
 {
     return rec_parse_field(['label'=>$label,'type'=>$type,'required'=>$required,'choices'=>$choices],$_POST[$key]??'');
+}
+
+function creator_fee_currencies(): array
+{
+    return ['USD'=>tx('美元（USD）','US dollars (USD)'), 'CNY'=>tx('人民币（CNY）','Chinese yuan (CNY)')];
 }
 
 function creator_save_redirect(string $page,array $scope,bool $deleted=false): never
@@ -197,7 +208,7 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
     $version=rec_unsigned($_POST['ver']??'');
     $accountId=$scope['account'];
     if ($action!=='followup-add') {
-        $old=rec_one('SELECT created_day,creator_id,fee_cents,ver FROM op_creator_collaborations WHERE id=? AND account_id=?',[$id,$accountId]);
+        $old=rec_one('SELECT created_day,creator_id,fee_cents,fee_currency,ver FROM op_creator_collaborations WHERE id=? AND account_id=?',[$id,$accountId]);
         if (!$old || (int)$old['ver']!==$version) throw creator_stale();
     }
     if ($action==='followup-delete') {
@@ -213,7 +224,14 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
     $createdDay=array_key_exists('created_day',$_POST)
         ? creator_actual_day('created_day',tx('合作登记日期','Collaboration date'))
         : ($old['created_day']??date('Y-m-d'));
-    $fee=$paid==='yes' ? creator_field('fee_cents','amount',tx('付费金额（USD）','Payment amount (USD)')) : null;
+    $fee=null;
+    $currency='USD';
+    if ($paid==='yes') {
+        $fee=creator_field('fee_cents','amount',tx('付费金额','Payment amount'));
+        $currency=array_key_exists('fee_currency',$_POST)
+            ? creator_field('fee_currency','enum',tx('付费币种','Payment currency'),true,creator_fee_currencies())
+            : ($old['fee_currency']??'USD');
+    }
     $product=creator_field('product_id','product',tx('寄样产品','Sample product'),false);
     $shipped=0;
     $recoveredDay=null;
@@ -238,16 +256,16 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
         if (!is_string($key) || !preg_match('/^[a-f0-9]{32}$/D',$key)) throw creator_stale();
         $db=db();
         $insert=$db->prepare('INSERT INTO op_creator_collaborations(account_id,creator_id,product_id,created_day,fee_cents,
-            shipped,recovered_day,videos,request_key) VALUES (?,?,?,?,?,?,?,?,?)
+            fee_currency,shipped,recovered_day,videos,request_key) VALUES (?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(account_id,request_key) DO NOTHING');
-        $insert->execute([$accountId,$creatorId,$product,$createdDay,$fee,$shipped,$recoveredDay,$videos,$key]);
+        $insert->execute([$accountId,$creatorId,$product,$createdDay,$fee,$currency,$shipped,$recoveredDay,$videos,$key]);
         if ($syncReimbursement && $fee!==null && $insert->rowCount()===1) {
             reimbursement_sync_creator((int)$db->lastInsertId(),true);
         }
     } else {
-        db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,created_day=?,fee_cents=?,shipped=?,
+        db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,created_day=?,fee_cents=?,fee_currency=?,shipped=?,
             recovered_day=?,videos=?,ver=ver+1 WHERE id=? AND account_id=?')
-            ->execute([$creatorId,$product,$createdDay,$fee,$shipped,$recoveredDay,$videos,$id,$accountId]);
+            ->execute([$creatorId,$product,$createdDay,$fee,$currency,$shipped,$recoveredDay,$videos,$id,$accountId]);
         if ($syncReimbursement) reimbursement_sync_creator($id,$old['fee_cents']===null && $fee!==null,(int)$old['creator_id']);
     }
 }

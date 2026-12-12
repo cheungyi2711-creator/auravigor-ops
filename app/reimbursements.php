@@ -13,6 +13,7 @@ function reimbursement_init(): void
     $additions=[
         'account_id'=>'INTEGER REFERENCES op_accounts(id)',
         'source_collaboration_id'=>'INTEGER REFERENCES op_creator_collaborations(id)',
+        'source_editor_id'=>'INTEGER REFERENCES op_editors(id)',
         'registered_at'=>'TEXT',
         'reimbursed_at'=>'TEXT',
     ];
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS op_reimbursements (
     channel_id INTEGER REFERENCES op_channels(id),
     account_id INTEGER REFERENCES op_accounts(id),
     source_collaboration_id INTEGER REFERENCES op_creator_collaborations(id),
+    source_editor_id INTEGER REFERENCES op_editors(id),
     category TEXT NOT NULL,
     title TEXT NOT NULL,
     amount_cents INTEGER NOT NULL CHECK(typeof(amount_cents)='integer' AND amount_cents>0),
@@ -44,6 +46,8 @@ SQL);
             }
             $db->exec('CREATE UNIQUE INDEX IF NOT EXISTS op_reimbursements_creator_source
                 ON op_reimbursements(source_collaboration_id) WHERE source_collaboration_id IS NOT NULL');
+            $db->exec('CREATE UNIQUE INDEX IF NOT EXISTS op_reimbursements_editor_source
+                ON op_reimbursements(source_editor_id,day) WHERE source_editor_id IS NOT NULL');
             $db->exec('CREATE INDEX IF NOT EXISTS op_reimbursements_by_shop ON op_reimbursements(account_id,day)');
             $db->exec('COMMIT');
         } catch (Throwable $error) {
@@ -113,9 +117,14 @@ function reimbursement_where(array $filters,string $prefix=' WHERE '): array
 
 function reimbursement_records_sql(): string
 {
-    return "SELECT id,day,channel_id,account_id,source_collaboration_id,category,title,amount_cents,currency,
+    return "SELECT id,day,channel_id,account_id,source_collaboration_id,source_editor_id,category,title,amount_cents,currency,
         reimbursed_day,registered_at,reimbursed_at,ver,
         CASE WHEN reimbursed_day IS NULL THEN 'pending' ELSE 'reimbursed' END status FROM op_reimbursements";
+}
+
+function reimbursement_is_linked(array $row): bool
+{
+    return isset($row['source_collaboration_id']) || isset($row['source_editor_id']);
 }
 
 function reimbursement_find(int $id): array
@@ -175,7 +184,7 @@ function reimbursement_sync_creator(int $collaborationId,bool $newFee,?int $prev
 {
     $entry=reimbursement_creator_entry($collaborationId);
     if (!$entry && !$newFee) return;
-    $record=rec_one("SELECT w.account_id,w.creator_id,w.created_day,w.fee_cents,a.channel_id,
+    $record=rec_one("SELECT w.account_id,w.creator_id,w.created_day,w.fee_cents,w.fee_currency,a.channel_id,
         COALESCE(NULLIF(c.handle,''),c.name) creator
         FROM op_creator_collaborations w JOIN op_creators c ON c.id=w.creator_id
         JOIN op_accounts a ON a.id=w.account_id JOIN op_channels ch ON ch.id=a.channel_id
@@ -187,23 +196,48 @@ function reimbursement_sync_creator(int $collaborationId,bool $newFee,?int $prev
     }
     $day=$record['created_day'];
     $amount=(int)$record['fee_cents'];
+    $currency=$record['fee_currency'];
     $title=$record['creator'];
     if (!$entry) {
         db()->prepare("INSERT INTO op_reimbursements
             (request_key,day,channel_id,account_id,source_collaboration_id,category,title,amount_cents,currency,registered_at,ver)
-            VALUES(?,?,?,?,?,'达人视频',?,?,'USD',?,?)")
+            VALUES(?,?,?,?,?,'达人视频',?,?,?,?,?)")
             ->execute([bin2hex(random_bytes(16)),$day,$record['channel_id'],$record['account_id'],$collaborationId,
-                $title,$amount,date('Y-m-d H:i:s'),random_int(1,PHP_INT_MAX)]);
+                $title,$amount,$currency,date('Y-m-d H:i:s'),random_int(1,PHP_INT_MAX)]);
         return;
     }
-    $amountOrDateChanged=$entry['day']!==$day || (int)$entry['amount_cents']!==$amount;
+    $feeChanged=$entry['day']!==$day || (int)$entry['amount_cents']!==$amount || $entry['currency']!==$currency;
     $creatorChanged=$previousCreatorId!==null && $previousCreatorId!==(int)$record['creator_id'];
-    if ($entry['reimbursed_day']!==null && ($amountOrDateChanged || $creatorChanged)) {
-        throw new DomainException(tx('这笔达人费用已报销。更正金额、日期或达人前，请在报销表转回待报销。','This creator fee was reimbursed. Move it to pending before correcting the amount, date, or creator.'));
+    if ($entry['reimbursed_day']!==null && ($feeChanged || $creatorChanged)) {
+        throw new DomainException(tx('这笔达人费用已报销。更正金额、币种、日期或达人前，请在报销表转回待报销。','This creator fee was reimbursed. Move it to pending before correcting the amount, currency, date, or creator.'));
     }
-    if ($amountOrDateChanged || $entry['title']!==$title) {
-        db()->prepare('UPDATE op_reimbursements SET day=?,title=?,amount_cents=?,ver=? WHERE id=?')
-            ->execute([$day,$title,$amount,random_int(1,PHP_INT_MAX),$entry['id']]);
+    if ($feeChanged || $entry['title']!==$title) {
+        db()->prepare('UPDATE op_reimbursements SET day=?,title=?,amount_cents=?,currency=?,ver=? WHERE id=?')
+            ->execute([$day,$title,$amount,$currency,random_int(1,PHP_INT_MAX),$entry['id']]);
+    }
+}
+
+function reimbursement_sync_editor(int $editorId,string $day,int $amount,bool $newPayment=false): void
+{
+    $entry=rec_one(reimbursement_records_sql().' WHERE source_editor_id=? AND day=?',[$editorId,$day]);
+    if (!$entry && !$newPayment) return;
+    if (isset($entry['reimbursed_day']) && (int)$entry['amount_cents']!==$amount) {
+        throw new DomainException(tx('这笔剪辑费已报销。更正或删除付款前，请在报销表转回待报销。',
+            'This editing fee was reimbursed. Move it to pending before correcting or deleting the payment.'));
+    }
+    if ($amount===0) {
+        if ($entry) db()->prepare('DELETE FROM op_reimbursements WHERE id=?')->execute([$entry['id']]);
+        return;
+    }
+    $title=(string)rec_scalar('SELECT name FROM op_editors WHERE id=?',[$editorId]);
+    if (!$entry) {
+        db()->prepare("INSERT INTO op_reimbursements
+            (request_key,day,source_editor_id,category,title,amount_cents,currency,registered_at,ver)
+            VALUES(?,?,?,'剪辑外包',?,?,'CNY',?,?)")
+            ->execute([bin2hex(random_bytes(16)),$day,$editorId,$title,$amount,date('Y-m-d H:i:s'),random_int(1,PHP_INT_MAX)]);
+    } elseif ((int)$entry['amount_cents']!==$amount || $entry['title']!==$title) {
+        db()->prepare('UPDATE op_reimbursements SET title=?,amount_cents=?,ver=? WHERE id=?')
+            ->execute([$title,$amount,random_int(1,PHP_INT_MAX),$entry['id']]);
     }
 }
 
@@ -311,8 +345,8 @@ function reimbursement_post(): void
             if (!$record || (string)$record['ver']!==$version) {
                 throw new DomainException(tx('报销记录已修改或删除，请重新打开后再操作。','The expense changed or was deleted. Reopen it before continuing.'));
             }
-            if ($record['source_collaboration_id']!==null && $action!=='status') {
-                throw new DomainException(tx('请从关联的达人记录修改或删除这笔支出。','Edit or delete this expense from its linked creator record.'));
+            if (reimbursement_is_linked($record) && $action!=='status') {
+                throw new DomainException(tx('请从关联的原始记录修改或删除这笔支出。','Edit or delete this expense from its linked source record.'));
             }
             if ($action==='delete') {
                 $db->prepare('DELETE FROM op_reimbursements WHERE id=?')->execute([$id]);

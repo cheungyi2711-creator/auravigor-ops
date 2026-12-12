@@ -81,6 +81,10 @@ function editors_post(): void
     if (!in_array($action,['add','edit','delete','activity','payment','activity-delete','payment-delete'],true)) {
         throw new DomainException(tx('操作无效。','Invalid action.'));
     }
+    if (in_array($action,['payment','payment-delete'],true)) {
+        require_once __DIR__.'/reimbursements.php';
+        reimbursement_init();
+    }
     $id=rec_unsigned($_POST['rid']??'');
     $version=rec_unsigned($_POST['ver']??'');
     $db=db();
@@ -138,11 +142,13 @@ function editors_save_day(int $id,string $day,string $action,int $version): void
     $row=rec_one('SELECT * FROM op_editor_days WHERE editor_id=? AND day=?',[$id,$day]);
     if ($action==='payment') {
         $amount=editors_field('payment',tx('当日实付（人民币）','Daily payment (CNY)'),'money');
-        if ($amount===(int)($row['paid_cents']??0)) return;
+        $previousAmount=(int)($row['paid_cents']??0);
+        if ($amount===$previousAmount) return;
         if ($version!==(int)($row['payment_version']??0)) throw editors_conflict();
         db()->prepare('INSERT INTO op_editor_days(editor_id,day,paid_cents,payment_version) VALUES(?,?,?,1)
             ON CONFLICT(editor_id,day) DO UPDATE SET paid_cents=excluded.paid_cents,payment_version=payment_version+1')
             ->execute([$id,$day,$amount]);
+        reimbursement_sync_editor($id,$day,$amount,$previousAmount===0 && $amount>0);
         return;
     }
     $assigned=editors_field('assigned',tx('当日新增条数','Added that day'),'count');
@@ -161,6 +167,7 @@ function editors_delete_day(int $id,string $day,string $action,int $version): vo
         if (!$row || $version!==(int)$row['payment_version'] || (int)$row['paid_cents']===0) throw editors_conflict();
         db()->prepare('UPDATE op_editor_days SET paid_cents=0,payment_version=payment_version+1 WHERE editor_id=? AND day=?')
             ->execute([$id,$day]);
+        reimbursement_sync_editor($id,$day,0);
         return;
     }
     if (!$row || $version!==(int)$row['work_version'] || !editors_has_work($row)) throw editors_conflict();
