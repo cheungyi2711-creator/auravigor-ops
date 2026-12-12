@@ -208,6 +208,7 @@ function workspace_channel_page(): void
         <?php if ($isTiktokShop): ?>
           <?php workspace_card('tiktok-daily',$scope+['view'=>'comments'],tx('刷评论记录','Comment records'),'social'); ?>
           <?php workspace_creator_cards($scope); ?>
+          <?php workspace_card('reimbursements',$scope+['status'=>'pending'],tx('待报销','Pending reimbursements'),'receipt'); ?>
         <?php endif; ?>
       </div>
     </section>

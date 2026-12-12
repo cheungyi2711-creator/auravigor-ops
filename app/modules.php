@@ -556,7 +556,11 @@ function records_post(string $page): void
             }
             if ($page==='accounts' && $action==='edit' && $source['kind']==='shop' &&
                 ($row['kind']!=='shop' || (int)$row['channel_id']!==(int)$source['channel_id'])) {
-                foreach (['products','orders','channel_sales','ads','plans','tiktok_daily_records','tiktok_shared_plan_stores','tiktok_weekly_ad_spend'] as $related) {
+                $relatedTables=['products','orders','channel_sales','ads','plans','tiktok_daily_records','tiktok_shared_plan_stores','tiktok_weekly_ad_spend'];
+                if (rec_scalar("SELECT 1 FROM pragma_table_info('op_reimbursements') WHERE name='account_id'")) {
+                    $relatedTables[]='reimbursements';
+                }
+                foreach ($relatedTables as $related) {
                     if (rec_scalar("SELECT 1 FROM op_$related WHERE account_id=? LIMIT 1",[$id])) {
                         throw new DomainException(tx('此店铺已有业务记录，请保留所属板块和店铺类别。','This store has business records. Keep its business area and store account type.'));
                     }

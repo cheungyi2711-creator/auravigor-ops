@@ -41,6 +41,7 @@ function ui_pages(): array
         'product-white-images'=>[tx('产品白底图','White-background product images'),'box'],
         'tiktok-product-images'=>[tx('TikTok 商品主图素材库','TikTok product listing images'),'tiktok'],
         'editors'=>[tx('剪辑外包','Freelance editors'),'film'],
+        'reimbursements'=>[tx('报销表','Reimbursements'),'receipt'],
         'vault'=>[tx('密码库','Password vault'),'lock'],
     ];
 }

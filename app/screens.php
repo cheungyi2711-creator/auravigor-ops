@@ -28,7 +28,7 @@ function render_login(string $error): void
 function shell_start(string $page,string $error): void
 {
     $pages=ui_pages(); $title=$pages[$page][0];
-    $context=workspace_context();
+    $context=$page==='reimbursements'?[]:workspace_context();
     if ($page==='channel' && $context && !$context['invalid_account']) {
         $title=$context['account']['name']??workspace_channel_name($context['channel']);
     }
@@ -58,7 +58,7 @@ function shell_start(string $page,string $error): void
               <a class="side-link <?=$selected?'active':''?>" <?=$selected?'aria-current="page"':''?> href="?p=channel&amp;channel=<?=$id?>"><?=icon(workspace_icon($channel['code']),18)?><span><?=h(workspace_channel_name($channel))?></span></a>
           <?php endforeach; ?>
           <p class="side-label"><?=tx('运营支持','Operations support')?></p>
-          <?php foreach(['editors','warehouses','materials'] as $id): ?><a class="side-link <?=$active===$id?'active':''?>" <?=$active===$id?'aria-current="page"':''?> href="?p=<?=$id?>"><?=icon($pages[$id][1],18)?><span><?=h($pages[$id][0])?></span></a><?php endforeach; ?>
+          <?php foreach(['editors','warehouses','materials','reimbursements'] as $id): ?><a class="side-link <?=$active===$id?'active':''?>" <?=$active===$id?'aria-current="page"':''?> href="?p=<?=$id?>"><?=icon($pages[$id][1],18)?><span><?=h($pages[$id][0])?></span></a><?php endforeach; ?>
         </nav>
         <div class="side-foot">
           <a class="vault-link <?=$page==='vault'?'active':''?>" <?=$page==='vault'?'aria-current="page"':''?> href="?p=vault"><span class="vault-mini"><?=icon('lock',17)?></span><?=tx('密码库','Password vault')?><?=icon('chev',13)?></a>

@@ -1,0 +1,293 @@
+<?php
+declare(strict_types=1);
+
+function reimbursement_init(): void
+{
+    static $ready=false;
+    if ($ready) return;
+    require_once __DIR__.'/creator-work.php';
+    creator_init();
+    $schema="SELECT name FROM pragma_table_info('op_reimbursements')";
+    $links=['account_id'=>'op_accounts','source_collaboration_id'=>'op_creator_collaborations'];
+    if (array_diff(array_keys($links),array_column(rec_all($schema),'name'))) {
+        $db=db();
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            $db->exec(<<<'SQL'
+CREATE TABLE IF NOT EXISTS op_reimbursements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_key TEXT NOT NULL UNIQUE,
+    day TEXT NOT NULL,
+    channel_id INTEGER REFERENCES op_channels(id),
+    account_id INTEGER REFERENCES op_accounts(id),
+    source_collaboration_id INTEGER REFERENCES op_creator_collaborations(id),
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK(typeof(amount_cents)='integer' AND amount_cents>0),
+    currency TEXT NOT NULL CHECK(currency IN ('CNY','USD')),
+    reimbursed_day TEXT CHECK(reimbursed_day IS NULL OR reimbursed_day>=day),
+    ver INTEGER NOT NULL
+);
+SQL);
+            $columns=array_flip(array_column(rec_all($schema),'name'));
+            foreach (array_diff_key($links,$columns) as $column=>$table) {
+                $db->exec("ALTER TABLE op_reimbursements ADD COLUMN $column INTEGER REFERENCES $table(id)");
+            }
+            $db->exec('CREATE UNIQUE INDEX IF NOT EXISTS op_reimbursements_creator_source
+                ON op_reimbursements(source_collaboration_id) WHERE source_collaboration_id IS NOT NULL');
+            $db->exec('CREATE INDEX IF NOT EXISTS op_reimbursements_by_shop ON op_reimbursements(account_id,day)');
+            $db->exec('COMMIT');
+        } catch (Throwable $error) {
+            $db->exec('ROLLBACK');
+            throw $error;
+        }
+    }
+    $ready=true;
+}
+
+function reimbursement_channels(): array
+{
+    records_init();
+    $channels=[0=>tx('通用支出','General expense')];
+    foreach (workspace_channels() as $row) $channels[(int)$row['id']]=workspace_channel_name($row);
+    return $channels;
+}
+
+function reimbursement_shops(): array
+{
+    records_init();
+    return array_column(rec_all("SELECT a.id,a.name FROM op_accounts a JOIN op_channels c ON c.id=a.channel_id
+        WHERE c.code='tiktok' AND a.kind='shop' ORDER BY a.id"),'name','id');
+}
+
+function reimbursement_scope(): array
+{
+    $filters=[];
+    $status=$_GET['status']??'';
+    if (in_array($status,['pending','reimbursed'],true)) $filters['status']=$status;
+    $channel=$_GET['channel']??'';
+    if (is_string($channel) && ctype_digit($channel) && isset(reimbursement_channels()[(int)$channel])) {
+        $filters['channel']=(int)$channel;
+    }
+    $shop=rec_unsigned($_GET['account']??'');
+    if ($shop && isset(reimbursement_shops()[$shop])) {
+        $channelId=(int)rec_scalar('SELECT channel_id FROM op_accounts WHERE id=?',[$shop]);
+        if (!isset($filters['channel']) || $filters['channel']===$channelId) {
+            $filters['channel']=$channelId;
+            $filters['account']=$shop;
+        }
+    }
+    return $filters;
+}
+
+function reimbursement_where(array $filters): array
+{
+    $conditions=[];
+    $params=[];
+    if (isset($filters['channel'])) {
+        if ((int)$filters['channel']===0) {
+            $conditions[]='channel_id IS NULL';
+        } else {
+            $conditions[]='channel_id=?';
+            $params[]=$filters['channel'];
+        }
+    }
+    if (isset($filters['status'])) {
+        $conditions[]=$filters['status']==='reimbursed' ? 'reimbursed_day IS NOT NULL' : 'reimbursed_day IS NULL';
+    }
+    if (isset($filters['account'])) {
+        $conditions[]='account_id=?';
+        $params[]=$filters['account'];
+    }
+    return [$conditions ? ' WHERE '.implode(' AND ',$conditions) : '',$params];
+}
+
+function reimbursement_records_sql(): string
+{
+    return "SELECT id,day,channel_id,account_id,source_collaboration_id,category,title,amount_cents,currency,reimbursed_day,ver,
+        CASE WHEN reimbursed_day IS NULL THEN 'pending' ELSE 'reimbursed' END status FROM op_reimbursements";
+}
+
+function reimbursement_find(int $id): array
+{
+    reimbursement_init();
+    return rec_one(reimbursement_records_sql().' WHERE id=?',[$id]);
+}
+
+function reimbursement_list(array $filters,int $limit,int $offset): array
+{
+    reimbursement_init();
+    [$where,$params]=reimbursement_where($filters);
+    return rec_all(reimbursement_records_sql().$where.' ORDER BY day DESC,id DESC LIMIT ? OFFSET ?',
+        [...$params,$limit,$offset]);
+}
+
+function reimbursement_count(array $filters): int
+{
+    reimbursement_init();
+    [$where,$params]=reimbursement_where($filters);
+    return (int)rec_scalar('SELECT COUNT(*) FROM op_reimbursements'.$where,$params);
+}
+
+function reimbursement_totals(array $filters=[]): array
+{
+    reimbursement_init();
+    $blank=['amount_cents'=>0,'count'=>0];
+    $totals=array_fill_keys(['CNY','USD'],['pending'=>$blank,'reimbursed'=>$blank]);
+    unset($filters['status']);
+    [$where,$params]=reimbursement_where($filters);
+    $rows=rec_all("SELECT currency,reimbursed_day IS NOT NULL AS paid,
+        SUM(amount_cents) amount_cents,COUNT(*) count FROM op_reimbursements".$where.' GROUP BY currency,paid',$params);
+    foreach ($rows as $row) {
+        $totals[$row['currency']][$row['paid']?'reimbursed':'pending']=[
+            'amount_cents'=>(int)$row['amount_cents'],'count'=>(int)$row['count'],
+        ];
+    }
+    return $totals;
+}
+
+function reimbursement_creator_entry(int $collaborationId): array
+{
+    return rec_one(reimbursement_records_sql().' WHERE source_collaboration_id=?',[$collaborationId]);
+}
+
+function reimbursement_remove_creator(int $collaborationId): void
+{
+    $entry=reimbursement_creator_entry($collaborationId);
+    if (!$entry) return;
+    if ($entry['reimbursed_day']!==null) {
+        throw new DomainException(tx('这笔达人费用已报销。更正或删除费用前，请在报销表转回待报销。','This creator fee was reimbursed. Move it to pending before correcting or deleting the fee.'));
+    }
+    db()->prepare('DELETE FROM op_reimbursements WHERE id=?')->execute([$entry['id']]);
+}
+
+function reimbursement_sync_creator(int $collaborationId,bool $newFee,?int $previousCreatorId=null): void
+{
+    $entry=reimbursement_creator_entry($collaborationId);
+    if (!$entry && !$newFee) return;
+    $record=rec_one("SELECT w.account_id,w.creator_id,w.created_day,w.fee_cents,a.channel_id,
+        COALESCE(NULLIF(c.handle,''),c.name) creator
+        FROM op_creator_collaborations w JOIN op_creators c ON c.id=w.creator_id
+        JOIN op_accounts a ON a.id=w.account_id JOIN op_channels ch ON ch.id=a.channel_id
+        WHERE w.id=? AND ch.code='tiktok' AND a.kind='shop'",[$collaborationId]);
+    if (!$record) throw new LogicException('Missing TikTok creator collaboration for reimbursement');
+    if ($record['fee_cents']===null) {
+        reimbursement_remove_creator($collaborationId);
+        return;
+    }
+    $day=$record['created_day'];
+    $amount=(int)$record['fee_cents'];
+    $title=$record['creator'];
+    if (!$entry) {
+        db()->prepare("INSERT INTO op_reimbursements
+            (request_key,day,channel_id,account_id,source_collaboration_id,category,title,amount_cents,currency,ver)
+            VALUES(?,?,?,?,?,'达人视频',?,?,'USD',?)")
+            ->execute([bin2hex(random_bytes(16)),$day,$record['channel_id'],$record['account_id'],$collaborationId,
+                $title,$amount,random_int(1,PHP_INT_MAX)]);
+        return;
+    }
+    $amountOrDateChanged=$entry['day']!==$day || (int)$entry['amount_cents']!==$amount;
+    $creatorChanged=$previousCreatorId!==null && $previousCreatorId!==(int)$record['creator_id'];
+    if ($entry['reimbursed_day']!==null && ($amountOrDateChanged || $creatorChanged)) {
+        throw new DomainException(tx('这笔达人费用已报销。更正金额、日期或达人前，请在报销表转回待报销。','This creator fee was reimbursed. Move it to pending before correcting the amount, date, or creator.'));
+    }
+    if ($amountOrDateChanged || $entry['title']!==$title) {
+        db()->prepare('UPDATE op_reimbursements SET day=?,title=?,amount_cents=?,ver=? WHERE id=?')
+            ->execute([$day,$title,$amount,random_int(1,PHP_INT_MAX),$entry['id']]);
+    }
+}
+
+function reimbursement_input(string $key,string $label,string $type,bool $required=true,array $choices=[]): mixed
+{
+    return rec_parse_field(['label'=>$label,'type'=>$type,'required'=>$required,'choices'=>$choices],$_POST[$key]??'');
+}
+
+function reimbursement_date(string $key,string $label,bool $required=true): string
+{
+    $day=reimbursement_input($key,$label,'date',$required);
+    if ($day>date('Y-m-d')) throw new DomainException(tx('请选择今天或更早的日期。','Choose today or an earlier date.'));
+    return $day;
+}
+
+function reimbursement_fields(): array
+{
+    $day=reimbursement_date('day',tx('支出日期','Expense date'));
+    $channelKey=$_POST['channel_id']??'';
+    if (!is_string($channelKey) || !ctype_digit($channelKey) || !isset(reimbursement_channels()[(int)$channelKey])) {
+        throw new DomainException(tx('请选择归属项目。','Choose a project for this expense.'));
+    }
+    $channel=(int)$channelKey ?: null;
+    $category=reimbursement_input('category',tx('支出类型','Expense category'),'text');
+    $title=reimbursement_input('title',tx('支出名称','Expense name'),'text');
+    $amount=reimbursement_input('amount_cents',tx('金额','Amount'),'amount');
+    $currency=reimbursement_input('currency',tx('币种','Currency'),'enum',true,['CNY'=>true,'USD'=>true]);
+    return [$day,$channel,$category,$title,$amount,$currency];
+}
+
+function reimbursement_paid_day(array $record,string $expenseDay,bool $statusOnly): ?string
+{
+    $status=$statusOnly || array_key_exists('status',$_POST) ? reimbursement_input(
+        'status',tx('报销状态','Reimbursement status'),'enum',true,['pending'=>true,'reimbursed'=>true]
+    ) : $record['status'];
+    if ($status==='pending') return null;
+    $entered=$statusOnly ? '' : reimbursement_date('reimbursed_day',tx('报销日期','Reimbursement date'),false);
+    $paidDay=$entered!=='' ? $entered : ($record['reimbursed_day']??date('Y-m-d'));
+    if ($paidDay<$expenseDay) throw new DomainException(tx('报销日期应为支出当天或之后。','The reimbursement date must be on or after the expense date.'));
+    return $paidDay;
+}
+
+function reimbursement_post(): void
+{
+    reimbursement_init();
+    $action=$_POST['record_action']??'';
+    if (!in_array($action,['add','edit','delete','status'],true)) {
+        throw new DomainException(tx('操作无效。','Invalid action.'));
+    }
+    $db=db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        if ($action==='add') {
+            $key=$_POST['request_key']??'';
+            if (!is_string($key) || !preg_match('/^[0-9a-f]{32}$/D',$key)) {
+                throw new DomainException(tx('请重新打开新增表单。','Reopen the new expense form.'));
+            }
+            $db->prepare('INSERT INTO op_reimbursements(request_key,day,channel_id,category,title,amount_cents,currency,ver)
+                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING')
+                ->execute([$key,...reimbursement_fields(),random_int(1,PHP_INT_MAX)]);
+        } else {
+            $id=rec_unsigned($_POST['rid']??'');
+            $version=$_POST['ver']??null;
+            $record=$id ? reimbursement_find($id) : [];
+            if (!$record || (string)$record['ver']!==$version) {
+                throw new DomainException(tx('报销记录已修改或删除，请重新打开后再操作。','The expense changed or was deleted. Reopen it before continuing.'));
+            }
+            if ($record['source_collaboration_id']!==null && $action!=='status') {
+                throw new DomainException(tx('请从关联的达人记录修改或删除这笔支出。','Edit or delete this expense from its linked creator record.'));
+            }
+            if ($action==='delete') {
+                $db->prepare('DELETE FROM op_reimbursements WHERE id=?')->execute([$id]);
+            } elseif ($action==='status') {
+                $paidDay=reimbursement_paid_day($record,$record['day'],true);
+                $db->prepare('UPDATE op_reimbursements SET reimbursed_day=?,ver=? WHERE id=?')
+                    ->execute([$paidDay,random_int(1,PHP_INT_MAX),$id]);
+            } else {
+                $fields=reimbursement_fields();
+                $paidDay=reimbursement_paid_day($record,$fields[0],false);
+                $db->prepare('UPDATE op_reimbursements SET day=?,channel_id=?,category=?,title=?,amount_cents=?,
+                    currency=?,reimbursed_day=?,ver=? WHERE id=?')
+                    ->execute([...$fields,$paidDay,random_int(1,PHP_INT_MAX),$id]);
+            }
+        }
+        $db->exec('COMMIT');
+    } catch (Throwable $error) {
+        $db->exec('ROLLBACK');
+        throw $error;
+    }
+    $filters=reimbursement_scope();
+    $page=rec_unsigned($_GET['pg']??'');
+    if ($page>1) $filters['pg']=$page;
+    header('Location: '.rec_url('reimbursements',$filters+['saved'=>$action]),true,303);
+    exit;
+}
+
+require_once __DIR__.'/reimbursements-views.php';

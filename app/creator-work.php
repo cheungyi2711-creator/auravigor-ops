@@ -69,7 +69,8 @@ function creator_context(string $page): array
     $issue=rec_scope_issue($page,$scope);
     if ($issue!=='') return [$scope,[],$issue];
     creator_init();
-    $account=rec_one('SELECT name,platform FROM op_accounts WHERE id=?',[$scope['account']]);
+    $account=rec_one('SELECT a.name,a.platform,c.code AS channel_code FROM op_accounts a
+        JOIN op_channels c ON c.id=a.channel_id WHERE a.id=?',[$scope['account']]);
     return [$scope,$account,null];
 }
 
@@ -190,16 +191,17 @@ function creator_delete_day(int $accountId): void
     if ($change->rowCount()!==1) throw creator_stale();
 }
 
-function creator_save_followup(string $action,array $scope,array $account): void
+function creator_save_followup(string $action,array $scope,array $account,bool $syncReimbursement): void
 {
     $id=rec_unsigned($_POST['rid']??'');
     $version=rec_unsigned($_POST['ver']??'');
     $accountId=$scope['account'];
     if ($action!=='followup-add') {
-        $old=rec_one('SELECT created_day,ver FROM op_creator_collaborations WHERE id=? AND account_id=?',[$id,$accountId]);
+        $old=rec_one('SELECT created_day,creator_id,fee_cents,ver FROM op_creator_collaborations WHERE id=? AND account_id=?',[$id,$accountId]);
         if (!$old || (int)$old['ver']!==$version) throw creator_stale();
     }
     if ($action==='followup-delete') {
+        if ($syncReimbursement) reimbursement_remove_creator($id);
         db()->prepare('DELETE FROM op_creator_collaborations WHERE id=? AND account_id=?')->execute([$id,$accountId]);
         return;
     }
@@ -234,14 +236,19 @@ function creator_save_followup(string $action,array $scope,array $account): void
     if ($action==='followup-add') {
         $key=$_POST['request_key']??'';
         if (!is_string($key) || !preg_match('/^[a-f0-9]{32}$/D',$key)) throw creator_stale();
-        db()->prepare('INSERT INTO op_creator_collaborations(account_id,creator_id,product_id,created_day,fee_cents,
+        $db=db();
+        $insert=$db->prepare('INSERT INTO op_creator_collaborations(account_id,creator_id,product_id,created_day,fee_cents,
             shipped,recovered_day,videos,request_key) VALUES (?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(account_id,request_key) DO NOTHING')
-            ->execute([$accountId,$creatorId,$product,$createdDay,$fee,$shipped,$recoveredDay,$videos,$key]);
+            ON CONFLICT(account_id,request_key) DO NOTHING');
+        $insert->execute([$accountId,$creatorId,$product,$createdDay,$fee,$shipped,$recoveredDay,$videos,$key]);
+        if ($syncReimbursement && $fee!==null && $insert->rowCount()===1) {
+            reimbursement_sync_creator((int)$db->lastInsertId(),true);
+        }
     } else {
         db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,created_day=?,fee_cents=?,shipped=?,
             recovered_day=?,videos=?,ver=ver+1 WHERE id=? AND account_id=?')
             ->execute([$creatorId,$product,$createdDay,$fee,$shipped,$recoveredDay,$videos,$id,$accountId]);
+        if ($syncReimbursement) reimbursement_sync_creator($id,$old['fee_cents']===null && $fee!==null,(int)$old['creator_id']);
     }
 }
 
@@ -260,13 +267,18 @@ function creator_outreach_post(): void
         return;
     }
     if (!in_array($action,['daily-save','daily-delete','followup-add','followup-edit','followup-delete'],true)) throw creator_stale();
+    $syncReimbursement=($account['channel_code']??null)==='tiktok' && str_starts_with($action,'followup-');
+    if ($syncReimbursement) {
+        require_once __DIR__.'/reimbursements.php';
+        reimbursement_init();
+    }
     $db=db();
     $db->exec('BEGIN IMMEDIATE');
     try {
         match ($action) {
             'daily-save'=>creator_save_day($scope['account']),
             'daily-delete'=>creator_delete_day($scope['account']),
-            default=>creator_save_followup($action,$scope,$account),
+            default=>creator_save_followup($action,$scope,$account,$syncReimbursement),
         };
         $db->exec('COMMIT');
     } catch (Throwable $error) {
