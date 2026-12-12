@@ -69,7 +69,6 @@ function shell_start(string $page,string $error): void
       <div class="main-column">
         <header class="topbar">
           <button type="button" class="mobile-nav" data-nav-toggle aria-expanded="false" aria-controls="sidebar" aria-label="<?=tx('打开导航','Open navigation')?>"><?=icon('menu')?></button>
-          <?php if($page!=='home'): ?><div class="crumb"><?=icon('layers',16)?><a href="?p=home"><?=h(site_title())?></a></div><?php endif; ?>
           <div class="bar-right"><?php language_picker(); ?><span class="avatar" title="<?=h(auth_username())?>"><?=icon('user',17)?></span></div>
         </header>
         <main id="main-content" class="content <?=$page==='home'?'dashboard':'inner-page'?>"<?=$page==='home'?' aria-label="'.h($title).'"':''?>>

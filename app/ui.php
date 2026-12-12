@@ -4,7 +4,6 @@ declare(strict_types=1);
 function lang_en(): bool { return ($_SESSION['locale'] ?? $_COOKIE['aura_language'] ?? 'zh') === 'en'; }
 function tx(string $zh, string $en): string { return lang_en() ? $en : $zh; }
 function csrf_field(): string { return '<input type="hidden" name="csrf" value="' . h(csrf_token()) . '">'; }
-function site_title(): string { return tx('小翼带着AuraVigor杀进美国了', 'Xiaoyi takes AuraVigor to America'); }
 
 function ui_pages(): array
 {
