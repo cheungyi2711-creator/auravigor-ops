@@ -6,7 +6,8 @@ function warehouse_init(): void
     static $ready = false;
     if ($ready) return;
     records_init();
-    if (!rec_scalar("SELECT 1 FROM sqlite_master WHERE type='table' AND name='op_warehouse_shipment_lines'")) {
+    $freightColumn = "SELECT 1 FROM pragma_table_info('op_warehouse_shipment_lines') WHERE name='freight_cents'";
+    if (!rec_scalar($freightColumn)) {
         $db = db();
         $db->exec('BEGIN IMMEDIATE');
         try {
@@ -33,9 +34,14 @@ CREATE TABLE IF NOT EXISTS op_warehouse_shipment_lines (
     shipment_id INTEGER NOT NULL REFERENCES op_warehouse_shipments(id) ON DELETE CASCADE,
     product_id INTEGER NOT NULL REFERENCES op_warehouse_catalog(id),
     quantity INTEGER NOT NULL CHECK (quantity > 0),
+    freight_cents INTEGER CHECK (freight_cents IS NULL OR (typeof(freight_cents)='integer' AND freight_cents >= 0)),
     PRIMARY KEY (shipment_id, product_id)
 ) WITHOUT ROWID;
 SQL);
+            if (!rec_scalar($freightColumn)) {
+                $db->exec("ALTER TABLE op_warehouse_shipment_lines ADD COLUMN freight_cents INTEGER
+                    CHECK (freight_cents IS NULL OR (typeof(freight_cents)='integer' AND freight_cents >= 0))");
+            }
             $db->exec('COMMIT');
         } catch (Throwable $error) {
             $db->exec('ROLLBACK');
@@ -53,8 +59,32 @@ function shipments_find(int $id): array
 
 function shipments_lines(int $id): array
 {
-    return rec_all('SELECT p.name,l.quantity FROM op_warehouse_shipment_lines l
+    return rec_all('SELECT p.name,l.quantity,l.freight_cents FROM op_warehouse_shipment_lines l
         JOIN op_warehouse_catalog p ON p.id=l.product_id WHERE l.shipment_id=? ORDER BY p.name', [$id]);
+}
+
+function warehouse_product_freight(): array
+{
+    warehouse_init();
+    $rows = rec_all(<<<'SQL'
+WITH splits AS (
+    SELECT shipment_id,COUNT(*) products,COUNT(freight_cents) allocated,SUM(freight_cents) split_cents
+    FROM op_warehouse_shipment_lines GROUP BY shipment_id
+), amounts AS (
+    SELECT l.product_id,l.quantity,
+        CASE WHEN x.products=1 THEN s.total_cents
+             WHEN x.allocated=x.products AND x.split_cents=s.total_cents THEN l.freight_cents
+        END freight_cents
+    FROM op_warehouse_shipment_lines l
+    JOIN op_warehouse_shipments s ON s.id=l.shipment_id
+    JOIN splits x ON x.shipment_id=l.shipment_id
+)
+SELECT p.name,COALESCE(SUM(a.freight_cents),0) freight_cents,
+    SUM(CASE WHEN a.freight_cents IS NOT NULL THEN a.quantity ELSE 0 END) shipped_units,
+    COUNT(a.freight_cents) included_shipments,COUNT(*)-COUNT(a.freight_cents) pending_shipments
+FROM amounts a JOIN op_warehouse_catalog p ON p.id=a.product_id GROUP BY p.id
+SQL);
+    return array_column($rows,null,'name');
 }
 
 function shipments_filters(): array
@@ -73,12 +103,16 @@ function shipments_input_rows(): array
         || count($names)!==count($quantities) || count($names)>50) {
         throw new DomainException(tx('商品行无效，每个订单最多可录入 50 种商品。','Invalid product rows. A shipment can contain up to 50 products.'));
     }
+    $freight = $_POST['product_freight']??array_fill(0,count($names),'');
+    if (!is_array($freight) || !array_is_list($freight) || count($freight)!==count($names)) {
+        throw new DomainException(tx('运费分摊明细无效。','Invalid freight allocation rows.'));
+    }
     $rows = [];
     foreach ($names as $index=>$name) {
-        if (!is_string($name) || !is_string($quantities[$index])) {
+        if (!is_string($name) || !is_string($quantities[$index]) || !is_string($freight[$index])) {
             throw new DomainException(tx('商品行无效。','Invalid product rows.'));
         }
-        $rows[] = ['name'=>$name, 'quantity'=>$quantities[$index]];
+        $rows[] = ['name'=>$name,'quantity'=>$quantities[$index],'freight_amount'=>$freight[$index]];
     }
     return $rows;
 }
@@ -93,22 +127,53 @@ function shipments_freight_label(): string
     return tx('运费总金额（RMB）','Total shipping cost (RMB)');
 }
 
+function shipments_split_label(): string
+{
+    return tx('分摊运费（RMB）','Allocated freight (RMB)');
+}
+
 function shipments_validated_items(): array
 {
     $nameField = ['label'=>tx('商品','Product'), 'type'=>'text', 'required'=>true];
     $quantityField = ['label'=>tx('数量','Quantity'), 'type'=>'positive', 'required'=>true];
+    $freightField = ['label'=>shipments_split_label(),'type'=>'money','required'=>false];
     $items = [];
     foreach (shipments_input_rows() as $row) {
-        if (trim($row['name'])==='' && trim($row['quantity'])==='') continue;
+        if (trim($row['name'])==='' && trim($row['quantity'])==='' && trim($row['freight_amount'])==='') continue;
         $name = rec_parse_field($nameField, $row['name']);
         $quantity = rec_parse_field($quantityField, $row['quantity']);
         $key = strtolower($name);
         if (isset($items[$key])) {
             throw new DomainException(tx('同一商品请填写在一行里。','Enter each product on one line.'));
         }
-        $items[$key] = ['name'=>$name, 'quantity'=>$quantity];
+        $items[$key] = ['name'=>$name,'quantity'=>$quantity,'freight_cents'=>rec_parse_field($freightField,$row['freight_amount'])];
     }
     if (!$items) throw new DomainException(tx('请至少填写一种商品及其数量。','Enter at least one product and its quantity.'));
+    return $items;
+}
+
+function shipments_allocated_items(array $items,int $total,array $previousItems=[]): array
+{
+    if (count($items)===1) {
+        $key = array_key_first($items);
+        $entered = $items[$key]['freight_cents'];
+        if ($entered!==null && $entered!==$total) {
+            throw new DomainException(tx('单商品订单使用总运费，请清空分摊运费或填入总运费。','Single-product shipments use the total freight. Clear the allocation or enter the full amount.'));
+        }
+        $items[$key]['freight_cents'] = null;
+        return $items;
+    }
+    foreach ($previousItems as $item) {
+        $key = strtolower($item['name']);
+        if (isset($items[$key])) $items[$key]['freight_cents'] = $item['freight_cents'];
+    }
+    $amounts = array_filter(array_column($items,'freight_cents'),static fn($amount): bool => $amount!==null);
+    if ($amounts && count($amounts)!==count($items)) {
+        throw new DomainException(tx('请填写每个商品的分摊运费，无运费的商品填 0。','Enter allocated freight for every product. Use 0 when a product has no charge.'));
+    }
+    if ($amounts && array_sum($amounts)!==$total) {
+        throw new DomainException(tx('各商品分摊运费之和必须等于运费总金额。','Allocated freight must add up to the total shipping cost.'));
+    }
     return $items;
 }
 
@@ -182,10 +247,12 @@ function shipments_post(): void
             $db->prepare('INSERT INTO op_warehouse_shipments(request_key,warehouse_id,carrier,day,total_cents)
                 VALUES(?,?,?,?,?)')->execute([$key,$warehouse,$carrier,$day,$total]);
             $id = (int)$db->lastInsertId();
-            shipments_save_items($db,$id,$items);
+            shipments_save_items($db,$id,shipments_allocated_items($items,$total));
             if (isset($filter['warehouse'])) $filter['warehouse']=$warehouse;
         } else {
-            $beforeItems = $received ? shipments_lines($id) : [];
+            $splitOmitted = !isset($_POST['product_freight']);
+            $beforeItems = $received || $splitOmitted ? shipments_lines($id) : [];
+            $items = shipments_allocated_items($items,$total,$splitOmitted ? $beforeItems : []);
             $receivedAt = $shipment['arrived_at'];
             if ($received && isset($_POST['received_day'])) {
                 $receipt = shipments_post_field('received_day','date',tx('入库日期','Received date'));
@@ -220,11 +287,11 @@ function shipments_save_items(PDO $db,int $id,array $items): void
 {
     $db->prepare('DELETE FROM op_warehouse_shipment_lines WHERE shipment_id=?')->execute([$id]);
     $catalog = $db->prepare('INSERT INTO op_warehouse_catalog(name) VALUES(?) ON CONFLICT(name) DO NOTHING');
-    $insert = $db->prepare('INSERT INTO op_warehouse_shipment_lines(shipment_id,product_id,quantity)
-        SELECT ?,id,? FROM op_warehouse_catalog WHERE name=?');
+    $insert = $db->prepare('INSERT INTO op_warehouse_shipment_lines(shipment_id,product_id,quantity,freight_cents)
+        SELECT ?,id,?,? FROM op_warehouse_catalog WHERE name=?');
     foreach ($items as $item) {
         $catalog->execute([$item['name']]);
-        $insert->execute([$id,$item['quantity'],$item['name']]);
+        $insert->execute([$id,$item['quantity'],$item['freight_cents'],$item['name']]);
     }
 }
 

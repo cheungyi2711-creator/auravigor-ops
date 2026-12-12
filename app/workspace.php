@@ -43,6 +43,11 @@ function workspace_media_page(string $page): bool
 
 function workspace_back_url(string $page, array $context): string
 {
+    if ($page==='packaging' && isset($_GET['product'])) {
+        $product=$_GET['product'];
+        $editing=($_GET['mode']??'')==='edit';
+        return rec_url('packaging',$editing && is_string($product) ? ['product'=>$product] : []);
+    }
     if ($page==='script-files') {
         $product=rec_unsigned($_GET['product']??'');
         return rec_url('scripts',$product ? ['product'=>$product] : []);
@@ -62,7 +67,7 @@ function workspace_back_url(string $page, array $context): string
         return rec_url($page, array_filter($filters, 'is_string'));
     }
     $parent = match ($page) {
-        'inventory', 'shipments' => 'warehouses',
+        'inventory', 'shipments', 'packaging' => 'warehouses',
         'accounts' => $context ? 'channel' : 'channels',
         'scripts' => 'materials',
         'products' => 'sales',

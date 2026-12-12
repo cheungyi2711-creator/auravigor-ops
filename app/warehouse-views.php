@@ -18,6 +18,7 @@ function warehouse_hub_page(): void
       <div class="section-title"><h2><?=tx('在途订单','In-transit shipments')?></h2></div>
       <div class="workspace-grid">
         <?php workspace_card('shipments',[],tx('查看在途订单','View shipments'),'box',tx($pending.' 单待入库',"$pending pending")); ?>
+        <?php workspace_card('packaging',[],tx('商品包装与头程成本','Product packaging and inbound freight'),'box'); ?>
       </div>
     </section>
     <section class="workspace-section">
@@ -167,6 +168,7 @@ function shipments_list(array $query): void
     $offset = ($current-1)*25;
     $rows = rec_all("SELECT s.*,w.name warehouse_name,
         (SELECT COUNT(*) FROM op_warehouse_shipment_lines l WHERE l.shipment_id=s.id) kinds,
+        (SELECT COUNT(*) FROM op_warehouse_shipment_lines l WHERE l.shipment_id=s.id AND l.freight_cents IS NULL) unallocated,
         (SELECT SUM(quantity) FROM op_warehouse_shipment_lines l WHERE l.shipment_id=s.id) units
         FROM op_warehouse_shipments s JOIN op_warehouses w ON w.id=s.warehouse_id
         WHERE $where ORDER BY s.day DESC,s.id DESC LIMIT 25 OFFSET $offset",$params);
@@ -212,7 +214,12 @@ function shipments_list(array $query): void
             <td><?=h(rec_warehouse_name($row['warehouse_name']))?></td>
             <td><?=h($row['kinds'])?></td>
             <td><?=h($row['units'])?></td>
-            <td><?=h(rec_cash((int)$row['total_cents'],'¥'))?></td>
+            <td>
+              <?=h(rec_cash((int)$row['total_cents'],'¥'))?>
+              <?php if ((int)$row['kinds']>1 && (int)$row['unallocated']>0): ?>
+                <span class="record-chip"><?=tx('待分摊','Pending allocation')?></span>
+              <?php endif; ?>
+            </td>
             <?php if ($received): ?><td><?=h($row['arrived_at'])?></td><?php endif; ?>
             <td><div class="row-actions">
               <?=rec_link('shipments',tx('查看详情','Details'),$query+['view'=>(int)$row['id']])?>
@@ -237,7 +244,17 @@ function shipments_form(array $query,array $shipment): void
     $posted = isset($_POST['shipment_action']);
     $rows = $id ? shipments_lines($id) : [];
     if ($posted) {
+        $savedRows = $rows;
         try { $rows = shipments_input_rows(); } catch (DomainException) { $rows = []; }
+        if (!isset($_POST['product_freight'])) {
+            $centsByName = [];
+            foreach ($savedRows as $saved) $centsByName[strtolower($saved['name'])] = $saved['freight_cents'];
+            foreach ($rows as &$row) {
+                unset($row['freight_amount']);
+                $row['freight_cents'] = $centsByName[strtolower(trim($row['name']))]??null;
+            }
+            unset($row);
+        }
     }
     if (($_POST['shipment_action']??null)==='more' && count($rows)<50) $rows[]=['name'=>'','quantity'=>''];
     if (count($rows)>1 && is_string($_POST['shipment_action']??null)
@@ -292,6 +309,7 @@ function shipments_form(array $query,array $shipment): void
           </div>
           <section class="shipment-items">
             <div class="section-title"><h2><?=tx('商品明细','Products')?></h2></div>
+            <p class="record-hint"><?=tx('单商品订单直接计入总运费。多商品订单可先留空，补录账单时逐项填写，合计须等于总运费。','Single-product shipments use the total freight. For mixed shipments, you can leave the allocation blank and enter each amount from the invoice later. The amounts must add up to the total freight.')?></p>
             <div data-shipment-rows>
               <?php foreach ($rows as $i=>$row) shipments_form_row($i,$row); ?>
             </div>
@@ -310,10 +328,12 @@ function shipments_form(array $query,array $shipment): void
 
 function shipments_form_row(int $index,array $row): void
 {
+    $freight = $row['freight_amount']??(isset($row['freight_cents']) ? number_format($row['freight_cents']/100,2,'.','') : '');
     ?>
     <div class="shipment-row" data-shipment-row>
       <label class="field"><?=tx('商品','Product')?><input name="product[]" list="warehouse-known-products" maxlength="160" value="<?=h($row['name'])?>"></label>
       <label class="field"><?=tx('数量','Quantity')?><input name="quantity[]" type="number" inputmode="numeric" min="1" max="9999999" step="1" value="<?=h($row['quantity'])?>"></label>
+      <label class="field"><?=shipments_split_label()?><input name="product_freight[]" type="number" inputmode="decimal" min="0" max="9999999.99" step="0.01" value="<?=h($freight)?>"></label>
       <button type="submit" name="shipment_action" value="remove:<?=h($index)?>" formnovalidate data-shipment-remove class="record-button secondary"><?=tx('移除','Remove')?></button>
     </div>
     <?php
@@ -324,6 +344,7 @@ function shipments_detail(array $query,array $shipment,bool $confirm): void
     $id = (int)$shipment['id'];
     $received = $shipment['arrived_at']!==null;
     $items = shipments_lines($id);
+    $single = count($items)===1;
     ?>
     <?php if (($_GET['saved']??null)==='arrived'): ?>
       <div class="record-notice" role="status"><?=tx('已确认到仓，商品库存已更新。','Arrival confirmed. Inventory updated.')?></div>
@@ -346,8 +367,10 @@ function shipments_detail(array $query,array $shipment,bool $confirm): void
         <?php if ($received): ?> · <?=tx('入库时间','Received at')?> <?=h($shipment['arrived_at'])?><?php endif; ?>
       </p>
       <div class="record-table-wrap"><table class="record-table">
-        <thead><tr><th scope="col"><?=tx('商品','Product')?></th><th scope="col"><?=tx('数量','Quantity')?></th></tr></thead>
-        <tbody><?php foreach ($items as $item): ?><tr><td><?=h($item['name'])?></td><td><?=h($item['quantity'])?></td></tr><?php endforeach; ?></tbody>
+        <thead><tr><th scope="col"><?=tx('商品','Product')?></th><th scope="col"><?=tx('数量','Quantity')?></th><th scope="col"><?=shipments_split_label()?></th></tr></thead>
+        <tbody><?php foreach ($items as $item): $freight = $single ? $shipment['total_cents'] : $item['freight_cents']; ?>
+          <tr><td><?=h($item['name'])?></td><td><?=h($item['quantity'])?></td><td><?=h($freight===null ? tx('待分摊','Pending allocation') : rec_cash((int)$freight,'¥'))?></td></tr>
+        <?php endforeach; ?></tbody>
       </table></div>
       <div class="row-actions form-actions">
         <?php if ($confirm && !$received): ?>

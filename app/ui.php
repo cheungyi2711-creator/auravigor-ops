@@ -24,6 +24,7 @@ function ui_pages(): array
         'warehouses'=>[tx('海外仓','Warehouses'),'warehouse'],
         'shipments'=>[tx('在途订单','In-transit shipments'),'box'],
         'inventory'=>[tx('库存与在途','Inventory & shipments'),'box'],
+        'packaging'=>[tx('商品包装与头程成本','Product packaging and inbound freight'),'box'],
         'creators'=>[tx('达人私域库','Creator directory'),'people'],
         'outreach'=>[tx('每日达人数据','Daily creator activity'),'video'],
         'creator-videos'=>[tx('达人视频库','Creator video library'),'film'],
@@ -103,7 +104,7 @@ function language_picker(): void
 
 function html_start(string $title, bool $showBanner = false): void
 {
-    echo '<!doctype html><html lang="'.(lang_en()?'en':'zh-CN').'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="color-scheme" content="light"><title>'.h($title).' · AuraVigor</title><link rel="icon" href="brand.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css?v=13">';
+    echo '<!doctype html><html lang="'.(lang_en()?'en':'zh-CN').'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="color-scheme" content="light"><title>'.h($title).' · AuraVigor</title><link rel="icon" href="brand.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css?v=14">';
     if ($showBanner) echo '<link rel="stylesheet" href="banner.css?v=2">';
     echo '<script defer src="app.js?v=5"></script></head><body>';
 }

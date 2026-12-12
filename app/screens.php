@@ -37,7 +37,7 @@ function shell_start(string $page,string $error): void
         $title=$_GET['period']==='week'?tx('周计划','Weekly plans'):tx('月计划','Monthly plans');
     }
     $active=match ($page) {
-        'inventory','shipments'=>'warehouses',
+        'inventory','shipments','packaging'=>'warehouses',
         'accounts','channels'=>'progress',
         default=>$page,
     };
