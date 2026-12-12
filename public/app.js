@@ -51,6 +51,62 @@ for (const form of document.querySelectorAll('[data-product-upload]')) {
     update();
 }
 
+for (const form of document.querySelectorAll('[data-tiktok-daily-form]')) {
+    const submit = form.querySelector('button[type="submit"]');
+    const status = form.querySelector('[data-daily-validation]');
+    const refundChoice = form.elements.namedItem('has_refunds');
+    const refunds = form.querySelector('[data-daily-refunds]');
+    const refundRows = refunds?.querySelector('[data-daily-refund-rows]');
+    const addRefund = refunds?.querySelector('[data-daily-refund-add]');
+    const refundTemplate = refunds?.querySelector('template[data-daily-refund-template]');
+    const limit = Number(refunds?.dataset.limit ?? 0);
+    const update = () => {
+        if (refunds && refundRows && addRefund) {
+            const showRefunds = refundChoice?.value === '1';
+            refunds.hidden = !showRefunds;
+            refunds.disabled = !showRefunds;
+            if (showRefunds) {
+                const choices = refundRows.querySelectorAll('select');
+                const selected = new Set();
+                for (const choice of choices) {
+                    const duplicate = choice.value && selected.has(choice.value);
+                    choice.setCustomValidity(duplicate ? refunds.dataset.duplicateLabel : '');
+                    selected.add(choice.value);
+                }
+                addRefund.hidden = limit < 2;
+                addRefund.disabled = choices.length >= limit;
+                for (const remove of refundRows.querySelectorAll('[data-daily-refund-remove]')) {
+                    remove.hidden = choices.length < 2;
+                }
+            }
+        }
+        const fields = [...form.querySelectorAll('input[required],select[required]')];
+        const invalid = fields.find(field => field.willValidate && !field.validity.valid);
+        submit.disabled = Boolean(invalid);
+        const label = invalid?.labels[0]?.querySelector('span')?.textContent ?? invalid?.labels[0]?.textContent;
+        const message = !invalid ? '' : invalid.validity.customError
+            ? invalid.validationMessage : status.dataset.invalidLabel + (label?.trim() ?? '');
+        if (status.textContent !== message) status.textContent = message;
+    };
+    refunds?.addEventListener('click', event => {
+        const remove = event.target.closest('[data-daily-refund-remove]');
+        if (!refundRows || !refundTemplate) return;
+        if (event.target.closest('[data-daily-refund-add]') && refundRows.children.length < limit) {
+            refundRows.append(refundTemplate.content.cloneNode(true));
+            refundRows.lastElementChild?.querySelector('select')?.focus();
+        } else if (remove && refundRows.children.length > 1) {
+            const row = remove.closest('[data-daily-refund-row]');
+            const nearby = row.nextElementSibling ?? row.previousElementSibling;
+            row.remove();
+            nearby?.querySelector('select')?.focus();
+        }
+        update();
+    });
+    form.addEventListener('input', update);
+    form.addEventListener('change', update);
+    update();
+}
+
 for (const form of document.forms) {
     const sections = [...form.querySelectorAll('[data-visible-when]')];
     if (!sections.length) continue;

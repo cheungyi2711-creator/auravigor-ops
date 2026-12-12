@@ -92,7 +92,7 @@ final class ReportPdf
         $summary = $title === tx('汇总', 'Summary');
         $right = $summary ? [1 => true] : [];
         foreach ($formats as $column => $format) {
-            if (in_array($format, ['int', 'decimal', 'usd', 'rmb'], true)) $right[$column] = true;
+            if (in_array($format, ['int', 'decimal', 'usd', 'rmb', 'ratio'], true)) $right[$column] = true;
         }
         $size = count($headers) > 10 ? 8 : 9;
         $leading = $size + 4;

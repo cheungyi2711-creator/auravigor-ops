@@ -33,6 +33,7 @@ function shell_start(string $page,string $error): void
         $title=$context['account']['name']??workspace_channel_name($context['channel']);
     }
     if ($page==='sales' && ($context['channel']['code']??null)==='amazon') $title=tx('销售额','Sales revenue');
+    if ($page==='tiktok-daily' && ($_GET['view']??null)==='comments') $title=tx('刷评论记录','Comment records');
     if ($page==='plans' && in_array($_GET['period']??null,['week','month'],true)) {
         $title=$_GET['period']==='week'?tx('周计划','Weekly plans'):tx('月计划','Monthly plans');
     }

@@ -18,7 +18,7 @@ function creator_shipment_choices(): array
 
 function creator_return_choices(): array
 {
-    return ['no'=>tx('未回收','Not received'),'yes'=>tx('已回收','Received')];
+    return ['no'=>tx('未发布','Not published'),'yes'=>tx('已发布','Published')];
 }
 
 function creator_username_title(array $account): string
@@ -180,13 +180,24 @@ function creator_directory_form(array $scope,array $account,array $row): void
     <?php
 }
 
-function creator_daily_source(): string
+function creator_daily_source(bool $tiktokDaily): string
 {
-    return 'SELECT day,connected,1 current_record FROM op_creator_connections WHERE account_id=?
+    $daily=$tiktokDaily
+        ? 'SELECT day,connected_creators AS connected FROM op_tiktok_daily_records
+            WHERE account_id=(SELECT account_id FROM account_scope) AND connected_creators IS NOT NULL'
+        : 'SELECT NULL AS day,NULL AS connected WHERE 0';
+    return "WITH account_scope(account_id) AS (VALUES (?)), daily_contacts AS ($daily)
+        SELECT day,connected,'daily' AS source FROM daily_contacts
         UNION ALL
-        SELECT old.day,SUM(old.partnered),0 FROM op_outreach old WHERE old.account_id=? AND NOT EXISTS (
-            SELECT 1 FROM op_creator_connections own WHERE own.account_id=old.account_id AND own.day=old.day
-        ) GROUP BY old.day';
+        SELECT own.day,own.connected,'contact' FROM op_creator_connections own
+        WHERE own.account_id=(SELECT account_id FROM account_scope)
+            AND NOT EXISTS (SELECT 1 FROM daily_contacts daily WHERE daily.day=own.day)
+        UNION ALL
+        SELECT old.day,SUM(old.partnered),'legacy' FROM op_outreach old
+        WHERE old.account_id=(SELECT account_id FROM account_scope)
+            AND NOT EXISTS (SELECT 1 FROM op_creator_connections own WHERE own.account_id=old.account_id AND own.day=old.day)
+            AND NOT EXISTS (SELECT 1 FROM daily_contacts daily WHERE daily.day=old.day)
+        GROUP BY old.day";
 }
 
 function creator_outreach_page(): void
@@ -226,19 +237,24 @@ function creator_outreach_page(): void
     }
     $day=date('Y-m-d');
     $month=rec_month_bounds();
-    $source=creator_daily_source();
+    $isTiktok=$account['platform']!=='instagram';
+    if ($isTiktok) {
+        require_once __DIR__.'/tiktok-daily.php';
+        tiktok_daily_init();
+    }
+    $source=creator_daily_source($isTiktok);
     $counts=rec_one("SELECT COALESCE(SUM(CASE WHEN day=? THEN connected END),0) daily,
-        COALESCE(SUM(connected),0) monthly FROM ($source) totals WHERE day>=? AND day<?",[$day,$id,$id,...$month]);
+        COALESCE(SUM(connected),0) monthly FROM ($source) totals WHERE day>=? AND day<?",[$day,$id,...$month]);
     ?>
     <div class="record-summary">
       <div><span><?=h(tx('今日建联达人','New contacts today'))?></span><strong><?=(int)$counts['daily']?></strong></div>
       <div><span><?=h(tx('本月建联达人','New contacts this month'))?></span><strong><?=(int)$counts['monthly']?></strong></div>
-      <?php if ($account['platform']!=='instagram'):
-          $legacyVideos=(int)rec_scalar('SELECT COALESCE(SUM(videos),0) FROM op_outreach WHERE account_id=? AND day>=? AND day<?',[$id,...$month]); ?>
-        <div><span><?=h(tx('本月回收视频','Videos received this month'))?></span><strong><?=$legacyVideos+creator_recovered_videos($id,$month)?></strong></div>
+      <?php if ($isTiktok): ?>
+        <div><span><?=h(tx('本月达人发布视频','Creator videos published this month'))?></span><strong><?=tiktok_daily_total($id,'recovered_videos',$month)?></strong></div>
       <?php endif; ?>
     </div>
     <?php creator_daily_list($scope,$source); ?>
+    <?php if ($isTiktok) rec_tiktok_daily_detail($scope,'recovered_videos',tx('日报达人发布视频','Daily record creator videos'),tx('发布数量（条）','Videos published')); ?>
     <?php creator_followup_list($scope); ?>
     <?php
 }
@@ -246,9 +262,9 @@ function creator_outreach_page(): void
 function creator_daily_list(array $scope,string $source): void
 {
     $id=$scope['account'];
-    $count=(int)rec_scalar("SELECT COUNT(*) FROM ($source) totals",[$id,$id]);
+    $count=(int)rec_scalar("SELECT COUNT(*) FROM ($source) totals",[$id]);
     [$offset,$pager]=creator_pager('outreach',$scope,$count,'daily_pg');
-    $days=rec_all("SELECT day,connected,current_record FROM ($source) totals ORDER BY day DESC LIMIT 25 OFFSET ?",[$id,$id,$offset]);
+    $days=rec_all("SELECT day,connected,source FROM ($source) totals ORDER BY day DESC LIMIT 25 OFFSET ?",[$id,$offset]);
     $legacy=rec_scalar('SELECT 1 FROM op_outreach WHERE account_id=? LIMIT 1',[$id]);
     ?>
     <section class="record-panel">
@@ -262,7 +278,9 @@ function creator_daily_list(array $scope,string $source): void
         </tr></thead><tbody>
         <?php foreach ($days as $day): ?>
           <tr><td><?=h($day['day'])?></td><td><?=(int)$day['connected']?></td><td><div class="row-actions">
-            <?php if ($day['current_record']): ?>
+            <?php if ($day['source']==='daily'): ?>
+              <?=rec_link('tiktok-daily',tx('编辑当日日报','Edit daily record'),$scope+['day'=>$day['day']])?>
+            <?php elseif ($day['source']==='contact'): ?>
               <?=rec_link('outreach',tx('编辑','Edit'),$scope+['mode'=>'new','type'=>'daily','day'=>$day['day']])?>
               <?=rec_link('outreach',tx('删除','Delete'),$scope+['mode'=>'daily-delete','day'=>$day['day']],'record-danger')?>
             <?php else: ?>
@@ -350,7 +368,7 @@ function creator_followup_list(array $scope): void
       <?php else: ?>
         <div class="record-table-wrap"><table class="record-table"><thead><tr>
           <?php foreach ([tx('登记日期','Date added'),tx('达人名称','Creator name'),tx('付费（USD）','Payment (USD)'),tx('寄样产品','Sample product'),
-              tx('寄样状态','Sample status'),tx('视频回收日期','Video received date'),tx('回收数量','Videos received'),tx('操作','Actions')] as $label): ?>
+              tx('寄样状态','Sample status'),tx('视频发布日期','Video publication date'),tx('发布数量','Videos published'),tx('操作','Actions')] as $label): ?>
             <th><?=h($label)?></th>
           <?php endforeach; ?>
         </tr></thead><tbody>
@@ -379,9 +397,9 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
     $fee=creator_saved_value('fee_cents',[],isset($row['fee_cents'])?number_format($row['fee_cents']/100,2,'.',''):'');
     $product=rec_unsigned(creator_saved_value('product_id',$row));
     $shipped=$_POST['shipped']??(!empty($row['shipped'])?'yes':'no');
-    $recovered=$_POST['recovered']??(isset($row['recovered_day'])?'yes':'no');
+    $published=$_POST['recovered']??(isset($row['recovered_day'])?'yes':'no');
     $showProduct=isset($products[$product]);
-    $showRecovery=$showProduct && $recovered==='yes';
+    $showPublication=$showProduct && $published==='yes';
     $request=$_POST['request_key']??'';
     if (!is_string($request) || !preg_match('/^[a-f0-9]{32}$/D',$request)) $request=bin2hex(random_bytes(16));
     ?>
@@ -411,17 +429,17 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
             <div class="field-wide" data-visible-when="product_id!=" <?=$showProduct?'':'hidden'?>>
               <div class="field-grid">
                 <?php creator_control('shipped',tx('是否已寄样','Sample shipped'),'enum',$shipped,false,creator_shipment_choices()); ?>
-                <?php creator_control('recovered',tx('是否已回收视频','Videos received'),'enum',$recovered,false,creator_return_choices()); ?>
-                <div class="field-wide" data-visible-when="recovered=yes" <?=$showRecovery?'':'hidden'?>>
+                <?php creator_control('recovered',tx('达人是否已发布视频','Has the creator published videos?'),'enum',$published,false,creator_return_choices()); ?>
+                <div class="field-wide" data-visible-when="recovered=yes" <?=$showPublication?'':'hidden'?>>
                   <div class="field-grid">
-                    <div class="field"><label for="f-recovered_day"><?=h(tx('视频回收日期','Video received date'))?></label>
+                    <div class="field"><label for="f-recovered_day"><?=h(tx('视频发布日期','Video publication date'))?></label>
                       <?php $dateValue=creator_saved_value('recovered_day',$row,date('Y-m-d')); ?>
                       <input type="date" name="recovered_day" id="f-recovered_day" max="<?=h(date('Y-m-d'))?>" value="<?=h(is_scalar($dateValue)?$dateValue:'')?>"
-                        data-required-when-visible <?=$showRecovery?'required':''?>></div>
-                    <div class="field"><label for="f-videos"><?=h(tx('回收数量','Videos received'))?></label>
+                        data-required-when-visible <?=$showPublication?'required':''?>></div>
+                    <div class="field"><label for="f-videos"><?=h(tx('发布数量','Videos published'))?></label>
                       <?php $countValue=creator_saved_value('videos',$row,''); ?>
                       <input type="number" name="videos" id="f-videos" min="1" max="9999999" step="1" inputmode="numeric"
-                        value="<?=h(is_scalar($countValue)?$countValue:'')?>" data-required-when-visible <?=$showRecovery?'required':''?>></div>
+                        value="<?=h(is_scalar($countValue)?$countValue:'')?>" data-required-when-visible <?=$showPublication?'required':''?>></div>
                   </div>
                 </div>
               </div>

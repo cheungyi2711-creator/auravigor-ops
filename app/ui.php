@@ -13,6 +13,7 @@ function ui_pages(): array
         'progress'=>[tx('进度日志','Progress journal'),'journal'],
         'plans'=>[tx('周计划与月计划','Weekly & monthly plans'),'checklist'],
         'reports'=>[tx('周报与月报','Weekly and monthly reports'),'journal'],
+        'tiktok-daily'=>[tx('每日记录表','Daily record'),'checklist'],
         'channels'=>[tx('业务板块','Business channels'),'layers'],
         'channel'=>[tx('业务板块','Business channel'),'layers'],
         'accounts'=>[tx('店铺与社媒账号','Stores & social accounts'),'store'],
@@ -21,6 +22,7 @@ function ui_pages(): array
         'products'=>[tx('商品目录','Product catalog'),'box'],
         'orders'=>[tx('刷单记录','Commission orders'),'receipt'],
         'ads'=>[tx('广告充值','Ad top-ups'),'wallet'],
+        'ad-spend'=>[tx('广告与视频周结','Weekly ads and video'),'wallet'],
         'warehouses'=>[tx('海外仓','Warehouses'),'warehouse'],
         'shipments'=>[tx('在途订单','In-transit shipments'),'box'],
         'inventory'=>[tx('库存与在途','Inventory & shipments'),'box'],
@@ -106,7 +108,7 @@ function html_start(string $title, bool $showBanner = false): void
 {
     echo '<!doctype html><html lang="'.(lang_en()?'en':'zh-CN').'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="color-scheme" content="light"><title>'.h($title).' · AuraVigor</title><link rel="icon" href="brand.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css?v=14">';
     if ($showBanner) echo '<link rel="stylesheet" href="banner.css?v=2">';
-    echo '<script defer src="app.js?v=5"></script></head><body>';
+    echo '<script defer src="app.js?v=7"></script></head><body>';
 }
 
 function friendly_day(): string

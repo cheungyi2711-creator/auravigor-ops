@@ -7,7 +7,7 @@ function records_init(): void
     if ($ready) return;
     $db = db();
     $db->exec('PRAGMA foreign_keys=ON');
-    if ((int)$db->query('PRAGMA user_version')->fetchColumn() >= 7) {
+    if ((int)$db->query('PRAGMA user_version')->fetchColumn() >= 11) {
         $ready = true;
         return;
     }
@@ -210,6 +210,78 @@ SQL);
                 CHECK (amount_cents IS NULL OR (typeof(amount_cents)='integer' AND amount_cents>=0));
                 PRAGMA user_version=7;");
         }
+        if ((int)$db->query('PRAGMA user_version')->fetchColumn() < 8) {
+            $db->exec(<<<'SQL'
+CREATE TABLE op_tiktok_shared_plan_stores (
+    plan_id INTEGER NOT NULL REFERENCES op_plans(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL REFERENCES op_accounts(id),
+    PRIMARY KEY (plan_id,account_id)
+) WITHOUT ROWID;
+CREATE INDEX op_tiktok_shared_plan_by_store ON op_tiktok_shared_plan_stores(account_id,plan_id);
+PRAGMA user_version=8;
+SQL);
+        }
+        if ((int)$db->query('PRAGMA user_version')->fetchColumn() < 9) {
+            $db->exec(<<<'SQL'
+CREATE TABLE op_tiktok_weekly_ad_spend (
+    account_id INTEGER NOT NULL REFERENCES op_accounts(id),
+    week_start TEXT NOT NULL CHECK(strftime('%w',week_start) IS '1'),
+    amount_cents INTEGER NOT NULL CHECK(typeof(amount_cents)='integer' AND amount_cents>=0),
+    ver INTEGER NOT NULL,
+    PRIMARY KEY (account_id,week_start)
+) WITHOUT ROWID;
+PRAGMA user_version=9;
+SQL);
+        }
+        if ((int)$db->query('PRAGMA user_version')->fetchColumn() < 10) {
+            $db->exec(<<<'SQL'
+CREATE TABLE op_tiktok_weekly_results (
+    account_id INTEGER NOT NULL REFERENCES op_accounts(id),
+    week_start TEXT NOT NULL CHECK(strftime('%w',week_start) IS '1'),
+    amount_cents INTEGER CHECK(amount_cents IS NULL OR (typeof(amount_cents)='integer' AND amount_cents>=0)),
+    attributed_sales_cents INTEGER CHECK(attributed_sales_cents IS NULL OR (typeof(attributed_sales_cents)='integer' AND attributed_sales_cents>=0)),
+    attribution_type TEXT,
+    best_video_url TEXT,
+    ver INTEGER NOT NULL,
+    PRIMARY KEY (account_id,week_start),
+    CHECK(amount_cents IS NOT NULL OR attributed_sales_cents IS NOT NULL OR best_video_url IS NOT NULL),
+    CHECK((attributed_sales_cents IS NULL AND attribution_type IS NULL)
+        OR (attributed_sales_cents IS NOT NULL AND COALESCE(attribution_type IN ('shop_ads','gmv_max'),0)))
+) WITHOUT ROWID;
+INSERT INTO op_tiktok_weekly_results(account_id,week_start,amount_cents,ver)
+    SELECT account_id,week_start,amount_cents,ver FROM op_tiktok_weekly_ad_spend;
+DROP TABLE op_tiktok_weekly_ad_spend;
+ALTER TABLE op_tiktok_weekly_results RENAME TO op_tiktok_weekly_ad_spend;
+PRAGMA user_version=10;
+SQL);
+        }
+        if ((int)$db->query('PRAGMA user_version')->fetchColumn() < 11) {
+            $db->exec(<<<'SQL'
+CREATE TABLE op_tiktok_weekly_results (
+    account_id INTEGER NOT NULL REFERENCES op_accounts(id),
+    week_start TEXT NOT NULL CHECK(strftime('%w',week_start) IS '1'),
+    amount_cents INTEGER CHECK(amount_cents IS NULL OR (typeof(amount_cents)='integer' AND amount_cents>=0)),
+    attributed_sales_cents INTEGER CHECK(attributed_sales_cents IS NULL OR (typeof(attributed_sales_cents)='integer' AND attributed_sales_cents>=0)),
+    attribution_type TEXT,
+    reported_return REAL CHECK(reported_return IS NULL OR (typeof(reported_return)='real' AND reported_return>=0)),
+    reported_return_type TEXT,
+    best_video_url TEXT,
+    ver INTEGER NOT NULL,
+    PRIMARY KEY (account_id,week_start),
+    CHECK(amount_cents IS NOT NULL OR attributed_sales_cents IS NOT NULL OR reported_return IS NOT NULL OR best_video_url IS NOT NULL),
+    CHECK((attributed_sales_cents IS NULL AND attribution_type IS NULL)
+        OR (attributed_sales_cents IS NOT NULL AND COALESCE(attribution_type IN ('shop_ads','gmv_max'),0))),
+    CHECK((reported_return IS NULL AND reported_return_type IS NULL)
+        OR (reported_return IS NOT NULL AND COALESCE(reported_return_type IN ('shop_ads','gmv_max'),0)))
+) WITHOUT ROWID;
+INSERT INTO op_tiktok_weekly_results(account_id,week_start,amount_cents,attributed_sales_cents,attribution_type,best_video_url,ver)
+    SELECT account_id,week_start,amount_cents,attributed_sales_cents,attribution_type,best_video_url,ver
+    FROM op_tiktok_weekly_ad_spend;
+DROP TABLE op_tiktok_weekly_ad_spend;
+ALTER TABLE op_tiktok_weekly_results RENAME TO op_tiktok_weekly_ad_spend;
+PRAGMA user_version=11;
+SQL);
+        }
         $db->exec('COMMIT');
         $ready = true;
     } catch (Throwable $e) {
@@ -287,15 +359,15 @@ function dashboard_data(): array
 
 function rec_tiktok_metrics(int $accountId): array
 {
-    require_once __DIR__.'/creator-work.php';
+    require_once __DIR__.'/tiktok-daily.php';
     records_init();
     $month=rec_month_bounds();
     return [
-        'sales_units'=>(int)rec_scalar("SELECT COALESCE(SUM(s.units),0) FROM op_sales s JOIN op_products p ON p.id=s.product_id
-            WHERE p.account_id=? AND s.day>=? AND s.day<? AND (s.period<>'week' OR date(s.day,'+6 days')<?)",[$accountId,...$month,$month[1]]),
-        'ad_cents'=>(int)rec_scalar('SELECT COALESCE(SUM(amount_cents),0) FROM op_ads WHERE account_id=? AND day>=? AND day<?',[$accountId,...$month]),
-        'videos'=>(int)rec_scalar('SELECT COALESCE(SUM(videos),0) FROM op_outreach WHERE account_id=? AND day>=? AND day<?',[$accountId,...$month])
-            + creator_recovered_videos($accountId,$month),
-        'open_plans'=>(int)rec_scalar("SELECT COUNT(*) FROM op_plans WHERE account_id=? AND status='open'",[$accountId]),
+        'sales_units'=>tiktok_daily_total($accountId,'sales_units',$month,true),
+        'ad_cents'=>tiktok_daily_total($accountId,'ad_topup_cents',$month),
+        'videos'=>tiktok_daily_total($accountId,'recovered_videos',$month),
+        'open_plans'=>(int)rec_scalar("SELECT COUNT(*) FROM op_plans p WHERE p.status='open' AND (
+            p.account_id=? OR EXISTS (SELECT 1 FROM op_tiktok_shared_plan_stores s WHERE s.plan_id=p.id AND s.account_id=?)
+        )",[$accountId,$accountId]),
     ];
 }

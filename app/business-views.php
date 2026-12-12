@@ -14,6 +14,9 @@ function rec_heading(array $def,string $key): string
 
 function rec_display(string $page,string $key,array $row,array $def): string
 {
+    if ($page==='plans' && $key==='plan_ownership') {
+        return !empty($row['is_tiktok_shared']) ? tx('两店共同计划','Shared plan') : tx('单店计划','Store-only plan');
+    }
     $v=$row[$key]??null; $t=$def['fields'][$key]['type']??'';
     if ($page==='plans' && (($key==='reason' && $row['status']!=='missed') || ($key==='completed_note' && $row['status']!=='done'))) return '—';
     if ($v===null || $v==='') return '—';
@@ -75,21 +78,34 @@ function rec_tabs(string $page,array $query): void
     }
 }
 
-function rec_summary(string $page, string $where,array $params,string $from,bool $orderAdvances=false): void
+function rec_summary(string $page, string $where,array $params,string $from,bool $orderAdvances=false,int $dailyAccount=0): void
 {
     $cells=[];
     $month=rec_month_bounds();
     $and=$where===''?' WHERE ':' AND ';
     if ($page==='ads') {
-        $select="SELECT COALESCE(SUM(r.amount_cents),0) FROM $from $where $and ";
-        $cells[tx('今日充值','Top-ups today')]=rec_cash((int)rec_scalar($select.'r.day=?',[...$params,date('Y-m-d')]));
-        $cells[tx('本月充值','Top-ups this month')]=rec_cash((int)rec_scalar($select.'r.day>=? AND r.day<?',[...$params,...$month]));
+        $today=date('Y-m-d');
+        if ($dailyAccount) {
+            $todayCents=tiktok_daily_total($dailyAccount,'ad_topup_cents',[$today,date('Y-m-d',strtotime('tomorrow'))]);
+            $monthCents=tiktok_daily_total($dailyAccount,'ad_topup_cents',$month);
+        } else {
+            $select="SELECT COALESCE(SUM(r.amount_cents),0) FROM $from $where $and ";
+            $todayCents=(int)rec_scalar($select.'r.day=?',[...$params,$today]);
+            $monthCents=(int)rec_scalar($select.'r.day>=? AND r.day<?',[...$params,...$month]);
+        }
+        $cells=[tx('今日充值','Top-ups today')=>rec_cash($todayCents),tx('本月充值','Top-ups this month')=>rec_cash($monthCents)];
     } elseif ($page==='creators') {
         $counts=rec_one("SELECT COUNT(*) total, COALESCE(SUM(r.tier='standard'),0) standard, COALESCE(SUM(r.tier='partner'),0) partner FROM $from $where",$params);
         $cells=[tx('已建联达人','Total creators')=>$counts['total'],tx('普通达人','Standard creators')=>$counts['standard'],tx('深度合作达人','Close partners')=>$counts['partner']];
     } elseif ($page==='inventory') {
         $s=rec_one("SELECT COALESCE(SUM(r.on_hand),0) stock,COALESCE(SUM(r.in_transit),0) transit,COALESCE(SUM(r.planned),0) planned FROM $from $where",$params);
         $cells=[tx('在库总数','On hand')=>$s['stock'],tx('在途总数','In transit')=>$s['transit'],tx('待备货数','Planned stock')=>$s['planned']];
+    } elseif ($page==='sales' && $dailyAccount) {
+        $today=[date('Y-m-d'),date('Y-m-d',strtotime('tomorrow'))];
+        $cells=[
+            tx('今日销量（件）','Units sold today')=>tiktok_daily_total($dailyAccount,'sales_units',$today),
+            tx('本月销量（件）','Units sold this month')=>tiktok_daily_total($dailyAccount,'sales_units',$month,true),
+        ];
     } elseif ($page==='sales' && isset($_GET['account'])) {
         $n=rec_scalar("SELECT COALESCE(SUM(r.units),0) FROM $from $where $and r.day>=? AND r.day<?
             AND (r.period<>'week' OR date(r.day,'+6 days')<?)",[...$params,...$month,$month[1]]);
@@ -105,6 +121,10 @@ function rec_summary(string $page, string $where,array $params,string $from,bool
             COALESCE(SUM(CASE WHEN r.day=? THEN r.units END),0) today_qty,
             COALESCE(SUM(CASE WHEN r.day=? THEN r.units*r.unit_cents END),0) today_cents $advance
             FROM $from $where $and r.day>=? AND r.day<?",[...$dates,...$params,...$month]);
+        if ($dailyAccount) {
+            $r['today_qty']=tiktok_daily_total($dailyAccount,'commission_orders',[$today,date('Y-m-d',strtotime('tomorrow'))]);
+            $r['qty']=tiktok_daily_total($dailyAccount,'commission_orders',$month);
+        }
         if ($orderAdvances) {
             $recovered=rec_scalar("SELECT COALESCE(SUM(r.recovered_cents),0) FROM $from $where",$params);
             $cells=[
@@ -125,7 +145,7 @@ function rec_summary(string $page, string $where,array $params,string $from,bool
         $r=rec_one("SELECT COALESCE(SUM(r.contacted),0) contacted,COALESCE(SUM(r.partnered),0) partnered,COALESCE(SUM(r.videos),0) videos FROM $from $where $and r.day>=? AND r.day<?",[...$params,...$month]);
         $cells=[tx('本月寻找达人','Contacted this month')=>$r['contacted'],tx('本月新建合作','New partners this month')=>$r['partnered']];
         if (!rec_scalar("SELECT 1 FROM op_accounts WHERE id=? AND platform='instagram'",[rec_unsigned($_GET['account'])])) {
-            $cells[tx('本月回收视频','Videos this month')]=$r['videos'];
+            $cells[tx('本月达人发布视频','Creator videos published this month')]=$r['videos'];
         }
     }
     if ($cells) {
@@ -133,6 +153,57 @@ function rec_summary(string $page, string $where,array $params,string $from,bool
         foreach ($cells as $label=>$value) echo '<div><span>'.h($label).'</span><strong>'.h($value).'</strong></div>';
         echo '</div>';
     }
+}
+
+function rec_tiktok_daily_detail(array $scope,string $metric,string $title,string $valueLabel,bool $formatUsd=false): void
+{
+    $rows=tiktok_daily_metric_list((int)$scope['account'],$metric);
+    if (!$rows) return;
+    ?>
+    <section class="record-panel">
+      <div class="panel-head"><h2><?=h($title)?></h2></div>
+      <?php if ($metric==='ad_topup_cents'): ?>
+        <p class="record-hint"><?=h(tx('当天填了日报充值金额时，合计以日报金额为准。原充值明细可在下方查看。','Totals use the top-up amount entered in the daily record for that date. Original top-up details are shown below.'))?></p>
+      <?php endif; ?>
+      <div class="record-table-wrap"><table class="record-table"><thead><tr>
+        <th scope="col"><?=h(tx('日期','Date'))?></th><th scope="col"><?=h($valueLabel)?></th><th scope="col"><?=h(tx('操作','Actions'))?></th>
+      </tr></thead><tbody>
+      <?php foreach ($rows as $row): ?>
+        <tr><td><?=h($row['day'])?></td><td><?=h($formatUsd?rec_cash((int)$row['value']):$row['value'])?></td>
+          <td><?=rec_link('tiktok-daily',tx('编辑当日日报','Edit daily record'),$scope+['day'=>$row['day']])?></td></tr>
+      <?php endforeach; ?>
+      </tbody></table></div>
+    </section>
+    <?php
+}
+
+function rec_tiktok_daily_sales_detail(array $scope): void
+{
+    $rows=array_filter(tiktok_daily_history($scope['account'],25),static fn(array $row): bool =>
+        $row['sales_units']!==null || $row['sales_amount_cents']!==null || $row['refund_total_cents']!==null);
+    if (!$rows) return;
+    ?>
+    <section class="record-panel">
+      <div class="panel-head"><h2><?=tx('日报销售与退款','Daily sales and refunds')?></h2></div>
+      <div class="record-table-wrap"><table class="record-table">
+        <thead><tr>
+          <?php foreach ([tx('日期','Date'),tx('销量（件）','Units sold'),tx('销售额（USD）','Sales (USD)'),
+              tx('退款金额（USD）','Refunds (USD)'),tx('操作','Actions')] as $label): ?>
+            <th scope="col"><?=h($label)?></th>
+          <?php endforeach; ?>
+        </tr></thead>
+        <tbody>
+          <?php foreach ($rows as $row): ?>
+            <tr><td><?=h($row['day'])?></td><td><?=h($row['sales_units']??'—')?></td>
+              <td><?=h($row['sales_amount_cents']===null?'—':rec_cash((int)$row['sales_amount_cents']))?></td>
+              <td><?=h($row['refund_total_cents']===null?'—':rec_cash((int)$row['refund_total_cents']))?></td>
+              <td><?=rec_link('tiktok-daily',tx('查看当日日报','Open daily record'),$scope+['day'=>$row['day']])?></td>
+            </tr>
+          <?php endforeach; ?>
+        </tbody>
+      </table></div>
+    </section>
+    <?php
 }
 
 function rec_filter_controls(string $page,array $query): void
@@ -161,16 +232,19 @@ function rec_filter_controls(string $page,array $query): void
 
 function rec_table(string $page,array $def,array $rows,array $query): void
 {
+    $cols=$def['cols'];
+    if ($page==='plans' && isset($def['fields']['plan_ownership'])) array_splice($cols,2,0,['plan_ownership']);
     echo '<div class="record-table-wrap"><table class="record-table"><thead><tr>';
-    foreach ($def['cols'] as $k) echo '<th scope="col">'.h(rec_heading($def,$k)).'</th>';
+    foreach ($cols as $k) echo '<th scope="col">'.h(rec_heading($def,$k)).'</th>';
     echo '<th scope="col">'.h(tx('操作','Actions')).'</th></tr></thead><tbody>';
     foreach ($rows as $row) {
         echo '<tr>';
-        foreach ($def['cols'] as $k) {
+        foreach ($cols as $k) {
             $display=rec_display($page,$k,$row,$def);
             echo '<td>';
             if ($page==='channels' && $k==='name') echo rec_link('accounts',$display,['channel'=>(int)$row['id']]);
             elseif ($page==='warehouses' && $k==='name') echo rec_link('inventory',$display,['warehouse'=>(int)$row['id']]);
+            elseif ($k==='plan_ownership') echo '<span class="record-chip">'.h($display).'</span>';
             elseif (in_array($k,['status','tier','kind','paid','period'],true)) echo '<span class="record-chip '.h((string)$row[$k]).'">'.h($display).'</span>';
             else echo nl2br(h($display),false);
             echo '</td>';
@@ -178,7 +252,7 @@ function rec_table(string $page,array $def,array $rows,array $query): void
         echo '<td><div class="row-actions">'.rec_link($page,tx('编辑','Edit'),$query+['edit'=>$row['id']]).
             rec_link($page,tx('删除','Delete'),$query+['remove'=>$row['id']],'record-danger').'</div></td></tr>';
         if ($page==='plans') {
-            echo '<tr class="plan-content-row"><td colspan="'.(count($def['cols'])+1).'"><b>'.
+            echo '<tr class="plan-content-row"><td colspan="'.(count($cols)+1).'"><b>'.
                 h(tx('计划内容','Plan details')).'</b><div class="plan-content">'.h($row['title']).'</div></td></tr>';
         }
     }
@@ -238,6 +312,12 @@ function rec_form(string $page,array $def,array $query,int $edit,string $storage
     if ($page==='plans') echo '<p class="record-hint">'.h($edit
         ? tx('完成时可填备注，未完成时可填原因。','Add completion notes or a reason if the plan is unfinished.')
         : tx('新计划默认进行中。周计划按周一至周五显示。','New plans start in progress. Weekly plans display Monday to Friday.')).'</p>';
+    if ($page==='plans' && !empty($existing['is_tiktok_shared'])) {
+        echo '<p class="record-hint">'.h(tx(
+            '内容和状态会同步到两家店铺。改为「仅当前店铺」会将计划移出另一家店铺。',
+            'Content and status updates appear in both stores. Switching to “This store only” removes the plan from the other store.'
+        )).'</p>';
+    }
     if (isset($def['fields']['advance_cents'])) {
         echo '<p class="record-hint">'.h(tx('垫资金额按整笔填美元。分次收回时，填写这笔记录累计收到的人民币金额。','Enter the full advance in USD. For partial repayments, enter the total recovered in RMB for this record.')).'</p>';
     }
@@ -247,7 +327,10 @@ function rec_form(string $page,array $def,array $query,int $edit,string $storage
         echo '<input type="hidden" name="rid" value="'.$edit.'"><input type="hidden" name="ver" value="'.h($ver).'">';
     }
     $defaults=['channel_id'=>$query['channel']??'', 'warehouse_id'=>$query['warehouse']??'', 'account_id'=>$query['account']??''];
-    if ($page==='plans' && isset($query['period'])) $defaults['period']=$query['period'];
+    if ($page==='plans') {
+        if (isset($query['period'])) $defaults['period']=$query['period'];
+        $defaults['plan_ownership']='store';
+    }
     $currentStatus=$_POST['status']??$existing['status']??'open';
     $assignShop=$edit && isset($query['channel'],$query['legacy']);
     echo '<div class="field-grid">';
@@ -265,6 +348,7 @@ function rec_form(string $page,array $def,array $query,int $edit,string $storage
         if (isset($_POST[$key])) $value=$_POST[$key];
         elseif ($edit) {
             $value=$existing[$key]??'';
+            if ($key==='plan_ownership') $value=empty($existing['is_tiktok_shared'])?'store':'shared';
             if ($key==='name' && $page==='warehouses') $value=rec_warehouse_name($value);
             if ($key==='name' && $page==='channels') $value=rec_channel_name($value,$existing['code']);
             if ($value!==null && in_array($t,['amount','money'],true)) $value=number_format($value/100,2,'.','');
@@ -297,7 +381,10 @@ function rec_remove(string $page,array $def,array $query,int $id,string $storage
         return;
     }
     $label=$row['title']??$row['name']??$row['day']??'';
-    echo '<p>'.h(tx('确认删除这条','Permanently delete this ').$def['singular'].($label!==''?' · '.$label:'').tx('？','?')).'</p>';
+    $confirm=$page==='plans' && !empty($row['is_tiktok_shared'])
+        ? tx('确认从两个店铺删除这条共同计划','Delete this shared plan from both stores')
+        : tx('确认删除这条','Permanently delete this ').$def['singular'];
+    echo '<p>'.h($confirm.($label!==''?' · '.$label:'').tx('？','?')).'</p>';
     $cancelQuery=$fromEdit ? $query+['edit'=>$id] : $query;
     echo '<form method="post" class="row-actions">'.csrf_field().'<input type="hidden" name="record_action" value="delete"><input type="hidden" name="rid" value="'.$id.'"><input type="hidden" name="ver" value="'.h($row['ver']).'"><button type="submit" class="record-button danger">'.h(tx('确认删除','Confirm deletion')).'</button>'.rec_link($page,tx('取消','Cancel'),$cancelQuery,'record-button secondary').'</form></section>';
 }
@@ -348,7 +435,22 @@ function records_page(string $page): void
         echo '<div class="record-panel record-context">'.h(tx('旧版记录','Legacy records')).' · '.$back.'</div>';
     }
     [$select,$from]=rec_query($storage);
-    rec_summary($storage,$where,$params,$from,isset($def['fields']['advance_cents']));
+    $isTikTokDaily=$scope['account'] && in_array($storage,['sales','orders','ads'],true) &&
+        rec_scalar("SELECT 1 FROM op_channels WHERE id=? AND code='tiktok'",[$scope['channel']]);
+    if ($isTikTokDaily) require_once __DIR__.'/tiktok-daily.php';
+    if ($isTikTokDaily && $storage==='ads') {
+        echo '<div class="record-tools">',rec_link('ad-spend',tx('广告消耗周结','Weekly ad spend'),$scope,'record-button secondary'),'</div>';
+    }
+    rec_summary($storage,$where,$params,$from,isset($def['fields']['advance_cents']),$isTikTokDaily?$scope['account']:0);
+    if ($isTikTokDaily) {
+        if ($storage==='sales') {
+            rec_tiktok_daily_sales_detail($scope);
+        } elseif ($storage==='ads') {
+            rec_tiktok_daily_detail($scope,'ad_topup_cents',tx('日报广告充值','Daily record ad top-ups'),tx('充值金额（USD）','Top-up amount (USD)'),true);
+        } else {
+            rec_tiktok_daily_detail($scope,'commission_orders',tx('日报刷单数量','Daily record commission orders'),tx('刷单数量','Commission order count'));
+        }
+    }
     $total=(int)rec_scalar("SELECT COUNT(*) FROM $from $where",$params);
     $last=max(1,(int)ceil($total/25));
     $current=min($last,max(1,rec_unsigned($_GET['pg']??'')));

@@ -68,7 +68,7 @@ function rec_defs(): array
     ],['account_id','name','handle','tier','paid','notes']);
     $add('outreach','达人日报','Creator outreach','达人日报','outreach log',[
         'day'=>$date,'account_id'=>$creatorAccount,'contacted'=>$field('寻找达人数','Creators contacted','count'),
-        'partnered'=>$field('新建合作数','New partnerships','count'),'videos'=>$field('回收视频数','Videos received','count'),
+        'partnered'=>$field('新建合作数','New partnerships','count'),'videos'=>$field('达人发布视频数','Creator videos published','count'),
         'paid'=>$paid,'notes'=>$notes,
     ],['day','account_id','contacted','partnered','videos','paid','notes'],'r.day DESC,r.id DESC');
     $add('ads','广告充值','Ad top-ups','充值记录','top-up',[
@@ -121,6 +121,9 @@ function rec_query(string $page): array
     if (in_array($page,['ads','orders','plans'],true)) {
         $from .= ' LEFT JOIN op_channels c ON c.id=COALESCE(r.channel_id,a.channel_id)';
         $select .= ',c.name channel_name,c.code channel_code,c.id channel_id';
+    }
+    if ($page==='plans') {
+        $select.=',EXISTS (SELECT 1 FROM op_tiktok_shared_plan_stores s WHERE s.plan_id=r.id) is_tiktok_shared';
     }
     if ($page === 'inventory') {
         $from .= ' JOIN op_warehouses w ON w.id=r.warehouse_id';
@@ -194,6 +197,19 @@ function rec_scope(string $page): array
 function rec_scoped_def(string $page,array $scope): ?array
 {
     $def=rec_defs()[$page]??null;
+    if ($page==='plans' && $scope['account'] &&
+        rec_scalar("SELECT 1 FROM op_channels WHERE id=? AND code='tiktok'",[$scope['channel']])) {
+        $def['fields']=array_slice($def['fields'],0,2,true)+[
+            'plan_ownership'=>[
+                'label'=>tx('计划归属','Plan ownership'),
+                'type'=>'enum','required'=>true,
+                'choices'=>[
+                    'store'=>tx('仅当前店铺','This store only'),
+                    'shared'=>tx('两个店铺共同','Shared by both stores'),
+                ],
+            ],
+        ]+$def['fields'];
+    }
     if ($page==='sales' && $scope['account'] &&
         rec_scalar("SELECT 1 FROM op_channels WHERE id=? AND code='tiktok'",[$scope['channel']])) {
         $frequency=$def['fields']['period']['choices'];
@@ -277,7 +293,8 @@ function rec_legacy_condition(string $page): string
 {
     return match ($page) {
         'ads' => 'c.id IS NULL',
-        'plans' => "(c.id IS NULL OR (c.code='tiktok' AND a.id IS NULL))",
+        'plans' => "(c.id IS NULL OR (c.code='tiktok' AND a.id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM op_tiktok_shared_plan_stores s WHERE s.plan_id=r.id)))",
         'creators','outreach' => "NOT EXISTS (SELECT 1 FROM op_accounts ac JOIN op_channels ch ON ch.id=ac.channel_id
             WHERE ac.id=r.account_id AND ((ch.code='tiktok' AND ac.kind='shop') OR (ch.code='social' AND ac.platform='instagram')))",
         'sales' => "a.channel_id NOT IN (SELECT id FROM op_channels WHERE code='tiktok')",
@@ -301,9 +318,18 @@ function rec_filters(string $page): array
         $conditions[]='r.warehouse_id=?'; $params[]=$warehouse; $query['warehouse']=$warehouse;
     }
     if ($aid) {
-        $conditions[]='a.id=?'; $params[]=$aid; $query['account']=$aid;
+        if ($page==='plans') {
+            $conditions[]="(a.id=? OR (c.code='tiktok' AND r.account_id IS NULL AND EXISTS (
+                SELECT 1 FROM op_tiktok_shared_plan_stores s WHERE s.plan_id=r.id AND s.account_id=?)))";
+            $params[]=$aid;
+        } else {
+            $conditions[]='a.id=?';
+        }
+        $params[]=$aid; $query['account']=$aid;
     } elseif ($page==='channel_sales') {
         $conditions[]='r.account_id IS NULL';
+    } elseif ($page==='plans') {
+        $conditions[]='NOT EXISTS (SELECT 1 FROM op_tiktok_shared_plan_stores s WHERE s.plan_id=r.id)';
     }
     if ($channel && !$aid && ($_GET['legacy']??'')==='1' &&
         rec_account_required($page,(string)rec_scalar('SELECT code FROM op_channels WHERE id=?',[$channel]))) {
@@ -426,6 +452,15 @@ function rec_assign_scope(string $page,array $row,array $scope,bool $isNew): arr
     return $row;
 }
 
+function rec_tiktok_plan_members(array $scope): array
+{
+    $shops=rec_rel_options('shop',['channel'=>$scope['channel']]);
+    if (count($shops)!==2 || !isset($shops[$scope['account']])) {
+        throw new DomainException(tx('共同计划需要两个 TikTok 店铺，请检查店铺设置。','A shared plan needs two TikTok stores. Check the store settings.'));
+    }
+    return array_keys($shops);
+}
+
 function records_post(string $page): void
 {
     records_init();
@@ -434,6 +469,7 @@ function records_post(string $page): void
     if ($issue!=='') throw new DomainException($issue);
     $storage=rec_storage_page($page,$scope);
     $def=rec_scoped_def($storage,$scope);
+    $ownershipField=$def['fields']['plan_ownership']??null;
     $action=$_POST['record_action'] ?? null;
     if (!$def || !in_array($action,['add','edit','delete'],true)) throw new DomainException(tx('操作无效。','Invalid action.'));
     $id=$action==='add' ? 0 : rec_unsigned($_POST['rid']??'');
@@ -442,6 +478,10 @@ function records_post(string $page): void
     $table='op_'.$storage;
     [$where,$params,$query]=rec_filters($storage);
     if ($action==='add' && isset($query['legacy'])) throw new DomainException(tx('请从所属业务板块录入新记录。','Add new records from the appropriate business area.'));
+    if ($page==='accounts' && $action==='edit') {
+        require_once __DIR__.'/tiktok-daily.php';
+        tiktok_daily_init();
+    }
     $db=db();
     $db->exec('BEGIN IMMEDIATE');
     try {
@@ -449,12 +489,17 @@ function records_post(string $page): void
         if ($action!=='add' && (!$source || (int)$source['ver']!==$version)) {
             throw new DomainException(tx('这条记录已被修改或删除。请返回列表，重新打开记录。','This record changed or was removed. Reopen it from the list.'));
         }
+        $wasShared=!empty($source['is_tiktok_shared']);
+        if ($wasShared && !$ownershipField) {
+            throw new DomainException(tx('请从参与的 TikTok 店铺打开这条共同计划。','Open this shared plan from a participating TikTok store.'));
+        }
         if ($action==='delete') {
             $row=$source;
             $db->prepare("DELETE FROM $table WHERE id=?")->execute([$id]);
         } else {
             $row=[];
             foreach ($def['fields'] as $key=>$f) {
+                if ($key==='plan_ownership') continue;
                 if ($storage==='plans' && $action==='add' && in_array($key,['status','reason','completed_note'],true)) continue;
                 $fixed=match ($key) {
                     'channel_id' => $scope['channel'] && in_array($storage,['channel_sales','ads','orders','plans'],true) ? (string)$scope['channel'] : null,
@@ -465,6 +510,16 @@ function records_post(string $page): void
                 $row[$key]=rec_parse_field($f,$fixed ?? $_POST[$key] ?? $previous);
             }
             $row=rec_assign_scope($storage,$row,$scope,$action==='add');
+            $sharedMembers=[];
+            $shared=false;
+            if ($ownershipField) {
+                $ownership=rec_parse_field($ownershipField,$_POST['plan_ownership']??($wasShared?'shared':'store'));
+                $shared=$ownership==='shared';
+                if ($shared) {
+                    if (!$wasShared) $sharedMembers=rec_tiktok_plan_members($scope);
+                    $row['account_id']=null;
+                }
+            }
             if (isset($def['fields']['advance_cents'])) {
                 foreach (['advance_cents','recovered_cents'] as $key) {
                     $row[$key]=$row[$key]??(array_key_exists($key,$_POST) ? 0 : ($source[$key]??0));
@@ -501,7 +556,7 @@ function records_post(string $page): void
             }
             if ($page==='accounts' && $action==='edit' && $source['kind']==='shop' &&
                 ($row['kind']!=='shop' || (int)$row['channel_id']!==(int)$source['channel_id'])) {
-                foreach (['products','orders','channel_sales','ads','plans'] as $related) {
+                foreach (['products','orders','channel_sales','ads','plans','tiktok_daily_records','tiktok_shared_plan_stores','tiktok_weekly_ad_spend'] as $related) {
                     if (rec_scalar("SELECT 1 FROM op_$related WHERE account_id=? LIMIT 1",[$id])) {
                         throw new DomainException(tx('此店铺已有业务记录，请保留所属板块和店铺类别。','This store has business records. Keep its business area and store account type.'));
                     }
@@ -523,11 +578,19 @@ function records_post(string $page): void
                 $sql='UPDATE '.$table.' SET '.implode('=?,',$cols).'=?,ver=ver+1 WHERE id=?';
                 $db->prepare($sql)->execute([...array_values($row),$id]);
             }
+            if ($wasShared && !$shared) {
+                $db->prepare('DELETE FROM op_tiktok_shared_plan_stores WHERE plan_id=?')->execute([$id]);
+            }
+            if ($sharedMembers) {
+                $addMember=$db->prepare('INSERT INTO op_tiktok_shared_plan_stores(plan_id,account_id) VALUES(?,?)');
+                foreach ($sharedMembers as $member) $addMember->execute([$id,$member]);
+            }
         }
         $detail = $row['title'] ?? $row['name'] ?? $row['day'] ?? '';
         if ($storage==='plans' && preg_match('/^(.{120})./us',$detail,$preview)) $detail=$preview[1].'…';
         $activityAccount=$row['account_id']??($page==='sales' && isset($row['product_id'])
             ? rec_scalar('SELECT account_id FROM op_products WHERE id=?',[$row['product_id']]) : null);
+        if ($ownershipField && $activityAccount===null) $activityAccount=$scope['account'];
         $activityChannel=$row['channel_id']??($activityAccount
             ? rec_scalar('SELECT channel_id FROM op_accounts WHERE id=?',[$activityAccount]) : null);
         $db->prepare('INSERT INTO op_activity (page,rid,day,title,detail,scope_channel,scope_account) VALUES (?,?,?,?,?,?,?)

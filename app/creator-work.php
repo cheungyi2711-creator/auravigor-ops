@@ -226,9 +226,9 @@ function creator_save_followup(string $action,array $scope,array $account): void
             throw new DomainException(tx('请选择当前合作可用的寄样产品。','Choose a sample product available for this collaboration.'));
         }
         $shipped=creator_field('shipped','enum',tx('是否已寄样','Sample shipped'),true,creator_shipment_choices())==='yes' ? 1 : 0;
-        if (creator_field('recovered','enum',tx('是否已回收视频','Videos received'),true,creator_return_choices())==='yes') {
-            $recoveredDay=creator_actual_day('recovered_day',tx('视频回收日期','Video received date'));
-            $videos=creator_field('videos','positive',tx('回收数量','Videos received'));
+        if (creator_field('recovered','enum',tx('达人是否已发布视频','Has the creator published videos?'),true,creator_return_choices())==='yes') {
+            $recoveredDay=creator_actual_day('recovered_day',tx('视频发布日期','Video publication date'));
+            $videos=creator_field('videos','positive',tx('发布数量','Videos published'));
         }
     }
     if ($action==='followup-add') {

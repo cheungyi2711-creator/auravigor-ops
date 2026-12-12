@@ -59,11 +59,11 @@ function workspace_back_url(string $page, array $context): string
         'shipments' => isset($_GET['view']) || isset($_GET['edit']) || isset($_GET['arrive']) || ($_GET['mode'] ?? '') === 'new',
         'outreach' => isset($_GET['edit']) || isset($_GET['remove']) || in_array($_GET['mode']??null,['new','history'],true),
         'scripts' => isset($_GET['view']) || isset($_GET['edit']) || isset($_GET['remove']) || ($_GET['mode']??'')==='new',
-        'channel', 'social-posts' => false,
+        'channel', 'social-posts', 'tiktok-daily' => false,
         default => isset($_GET['edit']) || isset($_GET['remove']) || ($_GET['mode'] ?? '') === 'new',
     };
     if ($detail) {
-        $filters = array_intersect_key($_GET, array_flip(['channel','account','warehouse','period','scope','pg','vp','day','month','status','product','source','legacy']));
+        $filters = array_intersect_key($_GET, array_flip(['channel','account','warehouse','period','scope','pg','vp','day','date','month','status','product','source','legacy']));
         return rec_url($page, array_filter($filters, 'is_string'));
     }
     $parent = match ($page) {
@@ -139,8 +139,11 @@ function workspace_channel_page(): void
     $code = $channel['code'];
     $base = ['channel'=>(int)$channel['id']];
     $scope = $base + ($account ? ['account'=>(int)$account['id']] : []);
+    $isTiktokShop = $code==='tiktok' && $account && $account['kind']==='shop';
     if (workspace_can_report($context)) {
-        echo '<div class="record-tools">', rec_link('reports', tx('下载周报 / 月报','Download weekly or monthly report'), $scope, 'record-button secondary'), '</div>';
+        echo '<div class="record-tools">';
+        if ($isTiktokShop) echo rec_link('tiktok-daily',tx('每日记录表','Daily record'),$scope,'record-button');
+        echo rec_link('reports',tx('下载周报 / 月报','Download weekly or monthly report'),$scope,'record-button secondary'),'</div>';
     }
     if (!$account && in_array($code,['tiktok','amazon','website','social'],true)) {
         $accounts = workspace_channel_accounts($channel);
@@ -176,7 +179,7 @@ function workspace_channel_page(): void
         if ($code!=='social') return;
     }
 
-    if ($code==='tiktok' && $account && $account['kind']==='shop') {
+    if ($isTiktokShop) {
         workspace_tiktok_metrics((int)$account['id'],$scope);
     }
 
@@ -202,7 +205,10 @@ function workspace_channel_page(): void
         <?php if ($code!=='social') workspace_card('sales',$scope,$code==='amazon'?tx('销售额','Sales revenue'):tx('销售记录','Sales records'),'chart'); ?>
         <?php if ($code!=='website') workspace_card('ads',$scope,tx('广告充值','Ad top-ups'),'wallet'); ?>
         <?php if (!in_array($code,['website','social'],true)) workspace_card('orders',$scope,tx('刷单记录','Commission orders'),'receipt'); ?>
-        <?php if ($code==='tiktok') workspace_creator_cards($scope); ?>
+        <?php if ($isTiktokShop): ?>
+          <?php workspace_card('tiktok-daily',$scope+['view'=>'comments'],tx('刷评论记录','Comment records'),'social'); ?>
+          <?php workspace_creator_cards($scope); ?>
+        <?php endif; ?>
       </div>
     </section>
     <?php if ($code==='website') return; ?>
@@ -243,8 +249,8 @@ function workspace_tiktok_metrics(int $accountId,array $scope): void
     $m = rec_tiktok_metrics($accountId);
     $cards = [
         ['sales','chart','blue',tx('本月销量','Units sold this month'),number_format($m['sales_units']),tx('件','units')],
-        ['ads','wallet','green',tx('本月广告费','Ad top-ups this month'),'$'.number_format($m['ad_cents']/100,2),'USD'],
-        ['outreach','video','sky',tx('本月回收视频','Videos received this month'),number_format($m['videos']),tx('条','videos')],
+        ['ads','wallet','green',tx('本月广告充值','Ad top-ups this month'),'$'.number_format($m['ad_cents']/100,2),'USD'],
+        ['outreach','video','sky',tx('本月达人发布视频','Creator videos published this month'),number_format($m['videos']),tx('条','videos')],
         ['plans','checklist','mint',tx('待完成计划','Open plans'),number_format($m['open_plans']),tx('项','plans')],
     ];
     ?>

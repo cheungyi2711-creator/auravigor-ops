@@ -118,6 +118,8 @@ try {
         'creators','outreach'=>'creator-work.php',
         'scripts'=>'scripts.php',
         'reports'=>'reports.php',
+        'tiktok-daily'=>'tiktok-daily.php',
+        'ad-spend'=>'tiktok-ad-spend.php',
         default=>null,
     };
     if ($extra!==null) require_once dirname(__DIR__).'/app/'.$extra;
@@ -136,6 +138,8 @@ try {
                 'creators'=>creator_directory_post(),
                 'outreach'=>creator_outreach_post(),
                 'scripts'=>scripts_post(),
+                'tiktok-daily'=>tiktok_daily_post(),
+                'ad-spend'=>tiktok_ad_spend_post(),
                 'channel','materials','reports'=>null,
                 default=>$mediaPage ? media_library_post($page) : records_post($page),
             };
@@ -161,6 +165,8 @@ try {
         'materials'=>workspace_materials_page(),
         'scripts'=>scripts_page(),
         'reports'=>reports_page(),
+        'tiktok-daily'=>tiktok_daily_page(),
+        'ad-spend'=>tiktok_ad_spend_page(),
         default=>$mediaPage ? media_library_page($page) : records_page($page),
     };
     echo '</main></div></div></body></html>';

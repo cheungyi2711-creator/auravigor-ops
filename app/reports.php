@@ -25,6 +25,12 @@ function reports_period_range(mixed $period, mixed $anchor): array
     return [$start, $start->modify($period === 'week' ? '+1 week' : '+1 month')];
 }
 
+function reports_default_date(string $channel, mixed $period): string
+{
+    return $channel==='tiktok' && $period==='week'
+        ? (new DateTimeImmutable('monday last week'))->format('Y-m-d') : date('Y-m-d');
+}
+
 function reports_download(): never
 {
     $context = reports_context();
@@ -36,7 +42,7 @@ function reports_download(): never
         default => throw new DomainException(tx('请选择 Excel 或 PDF。', 'Choose Excel or PDF.')),
     };
     $period = $_GET['period'] ?? 'week';
-    [$start, $end] = reports_period_range($period, $_GET['date'] ?? date('Y-m-d'));
+    [$start, $end] = reports_period_range($period, $_GET['date'] ?? reports_default_date($context['channel']['code'],$period));
     require_once __DIR__ . '/report-data.php';
     require_once __DIR__ . '/media-delivery.php';
     $report = report_data($context, $period, $start, $end);
@@ -69,11 +75,28 @@ function reports_page(): void
     $accounts = workspace_channel_accounts($channel);
     $selected = (int)($context['account']['id'] ?? 0);
     $period = ($_GET['period'] ?? '') === 'month' ? 'month' : 'week';
-    $date = $_GET['date'] ?? date('Y-m-d');
-    if (!is_string($date)) $date = date('Y-m-d');
+    $defaultDate = reports_default_date($channel['code'],$period);
+    $date = is_string($_GET['date']??null) ? $_GET['date'] : $defaultDate;
+    $spendScope = $channel['code']==='tiktok' && $selected ? ['channel'=>(int)$channel['id'],'account'=>$selected] : [];
+    if ($spendScope && ($_GET['period']??null)==='week' && is_string($_GET['date']??null)) {
+        try {
+            [$spendWeek] = reports_period_range('week',$date);
+            if ($spendWeek < new DateTimeImmutable('monday this week')) {
+                $spendScope['date'] = $spendWeek->format('Y-m-d');
+            }
+        } catch (DomainException) {
+            // An invalid report date leaves the ad-spend page on its default week.
+        }
+    }
     ?>
     <section class="record-panel">
-        <h2><?=tx('选择报表范围', 'Choose your report scope')?></h2>
+        <div class="panel-head">
+            <h2><?=tx('选择报表范围', 'Choose your report scope')?></h2>
+            <?php if ($spendScope) {
+                $store = $context['account']['name'];
+                echo rec_link('ad-spend',tx('录入 '.$store.' 的周消耗','Enter weekly ad spend for '.$store),$spendScope,'record-button secondary');
+            } ?>
+        </div>
         <p class="record-hint"><?=tx('日期可选期间内任意一天。周报从周一到周日，月报按自然月。', 'Choose any date in the period. Weekly reports run Monday through Sunday. Monthly reports follow calendar months.')?></p>
         <form method="get" class="record-form">
             <input type="hidden" name="p" value="reports">
