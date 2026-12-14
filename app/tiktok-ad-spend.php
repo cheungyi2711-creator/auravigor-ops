@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/tiktok-video-totals.php';
+
 function tiktok_ad_spend_context(): array
 {
     records_init();
@@ -69,6 +71,41 @@ function tiktok_ad_spend_post(): void
     if ($issue!==null) throw new DomainException($issue);
     $week=tiktok_ad_spend_selected_week()->format('Y-m-d');
     $action=$_POST['record_action']??'';
+    if (in_array($action,['publication-save','publication-delete'],true)) {
+        if (($_POST['week_start']??null)!==$week) throw tiktok_ad_spend_stale();
+        tiktok_video_totals_init();
+        $db=db();
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            tiktok_video_publication_save($scope['account'],$week);
+            $db->exec('COMMIT');
+        } catch (Throwable $error) {
+            $db->exec('ROLLBACK');
+            throw $error;
+        }
+        header('Location: '.rec_url('ad-spend',$scope+['date'=>$week,'saved'=>'publication']),true,303);
+        exit;
+    }
+    if ($action==='video-totals') {
+        if (($_POST['week_start']??null)!==$week || !is_string($_POST['video_ver']??null) || !ctype_digit($_POST['video_ver'])) throw tiktok_ad_spend_stale();
+        $counts=[];
+        foreach (['recovered_videos','owned_videos_published'] as $field) {
+            $value=rec_parse_field(['label'=>tx('视频数量','Video count'),'type'=>'count','required'=>false],$_POST[$field]??'');
+            $counts[]=$value===''?null:$value;
+        }
+        tiktok_video_totals_init();
+        $db=db();
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            tiktok_video_totals_save($scope['account'],$week,(int)$_POST['video_ver'],...$counts);
+            $db->exec('COMMIT');
+        } catch (Throwable $error) {
+            $db->exec('ROLLBACK');
+            throw $error;
+        }
+        header('Location: '.rec_url('ad-spend',$scope+['date'=>$week,'saved'=>'videos']),true,303);
+        exit;
+    }
     $version=$_POST['ver']??null;
     if (($_POST['week_start']??null)!==$week || !is_string($version) || !ctype_digit($version)
         || !in_array($action,['save','delete'],true)) throw tiktok_ad_spend_stale();

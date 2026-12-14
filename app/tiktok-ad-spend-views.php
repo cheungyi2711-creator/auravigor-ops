@@ -29,6 +29,7 @@ function tiktok_ad_spend_page(): void
     $notice=match ($_GET['saved']??'') {
         '1'=>tx('本周广告与视频记录已保存。','Weekly ad and video record saved.'),
         'delete'=>tx('本周广告与视频记录已删除。','Weekly ad and video record deleted.'),
+        'publication'=>tx('视频发布记录已更新。','Video publication record updated.'),
         default=>'',
     };
     if ($notice!=='') echo '<p class="record-notice" role="status">'.h($notice).'</p>';
@@ -120,6 +121,7 @@ function tiktok_ad_spend_page(): void
       </form>
     </section>
     <?php
+    tiktok_video_totals_form($scope,$monday);
 }
 
 function tiktok_ad_spend_confirm(array $query,string $range,array $row): void

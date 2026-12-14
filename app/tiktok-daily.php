@@ -58,6 +58,8 @@ SQL);
             throw $error;
         }
     }
+    require_once __DIR__.'/tiktok-video-totals.php';
+    tiktok_video_totals_init();
     $ready = true;
 }
 
@@ -158,7 +160,9 @@ function tiktok_daily_base_sql(string $metric): ?string
               SELECT 1 FROM op_creator_connections c WHERE c.account_id=o.account_id AND c.day=o.day)',
         'recovered_videos'=>'SELECT day,videos value FROM op_outreach WHERE account_id=:account
             UNION ALL SELECT recovered_day,videos FROM op_creator_collaborations
-            WHERE account_id=:account AND recovered_day IS NOT NULL',
+            WHERE account_id=:account AND recovered_day IS NOT NULL
+            UNION ALL SELECT published_day,units FROM op_tiktok_video_publications
+            WHERE account_id=:account AND deleted=0',
         default=>null,
     };
 }
@@ -184,6 +188,9 @@ function tiktok_daily_total(int $accountId,string $metric,array $bounds,bool $in
     if (in_array($metric,['connected_creators','recovered_videos'],true)) {
         require_once __DIR__.'/creator-work.php';
         creator_init();
+    }
+    if (in_array($metric,['recovered_videos','owned_videos_published'],true)) {
+        return tiktok_video_period_total($accountId,$metric,$bounds)??0;
     }
     $params = ['account'=>$accountId,'first'=>$bounds[0],'until'=>$bounds[1]];
     $filter = 'account_id=:account AND day>=:first AND day<:until';

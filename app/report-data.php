@@ -49,7 +49,7 @@ function report_data(array $context, string $period, DateTimeImmutable $start, D
             report_weekly_ad_spend($from, $through, $accountScope, $params, $summary, $sections);
         }
         if ($tiktok) {
-            $published = report_daily_sum($daily,'owned_videos_published',null);
+            $published = report_tiktok_video_total($accountScope,$params,'owned_videos_published',[$from,$until]);
             $summary[] = [tx('本期自营发布视频','In-house videos published in period'),$published ?? tx('未记录','Not recorded'),tx('条','videos')];
             $summary[] = [tx('本期刷评论数','Commissioned comments in period'),report_daily_sum($daily,'commission_comments'),tx('条','comments')];
             report_refunds($from, $until, $accountScope, $params, $daily, $summary, $sections);
@@ -163,7 +163,26 @@ function report_tiktok_daily(string $from, string $until, string $scope, array $
         $rows,[1=>'date',2=>'int',3=>'usd',5=>'int',6=>'int',7=>'int',8=>'int',9=>'int',10=>'usd'],
         tx('已填写的数据用于当天汇总。有对应店铺明细的空项沿用明细。自营发布视频留空表示未记录。',
             'Daily totals use the values entered here. Blank fields use store details where available. A blank in-house video count means no count was recorded.'));
+    $weekly=rec_all("SELECT a.name,r.week_start,date(r.week_start,'+6 days'),r.recovered_videos,r.owned_videos_published
+        FROM op_tiktok_weekly_video_totals r JOIN op_accounts a ON a.id=r.account_id
+        WHERE $scope AND r.week_start>=? AND date(r.week_start,'+7 days')<=? ORDER BY r.week_start,a.id",[...$params,$from,$until]);
+    if ($weekly) {
+        $sections[]=report_section(tx('视频发布周合计','Weekly video publishing totals'),
+            [tx('店铺','Store'),tx('周一','Monday'),tx('周日','Sunday'),tx('达人发布视频','Creator videos published'),tx('自营视频发布','In-house videos published')],
+            $weekly,[1=>'date',2=>'date',3=>'int',4=>'int'],
+            tx('已按周补录的项目采用整周合计。','Recorded weekly totals apply to their full week.'));
+    }
     return $daily;
+}
+
+function report_tiktok_video_total(string $scope,array $params,string $metric,array $bounds): ?int
+{
+    $total=null;
+    foreach (rec_all("SELECT a.id FROM op_accounts a WHERE $scope",$params) as $account) {
+        $count=tiktok_video_period_total((int)$account['id'],$metric,$bounds);
+        if ($count!==null) $total=($total??0)+$count;
+    }
+    return $total;
 }
 
 function report_refunds(string $from, string $until, string $scope, array $params, array $daily, array &$summary, array &$sections): void
@@ -449,9 +468,15 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
         $collaborationScope AND r.recovered_day>=? AND r.recovered_day<?
         UNION ALL
         SELECT a.name,r.day,NULL,NULL,NULL,SUM(r.videos),a.id FROM op_outreach r JOIN op_accounts a ON a.id=r.account_id
-        WHERE $scope AND r.day>=? AND r.day<? AND r.videos>0 GROUP BY a.id,a.name,r.day
-        ORDER BY recovered_day,account,created_day,creator,product,videos",[...$periodParams,...$periodParams]);
-    $summary[] = [tx('本期达人发布视频','Creator videos published in period'),report_total_with_daily($recoveries,$daily,'videos','recovered_videos','recovered_day'),tx('条','videos')];
+        WHERE $scope AND r.day>=? AND r.day<? AND r.videos>0 GROUP BY a.id,a.name,r.day".
+        ($code==='tiktok' ? " UNION ALL SELECT a.name,r.published_day || CASE WHEN r.published_time IS NOT NULL THEN ' ' || r.published_time ELSE '' END,
+            NULL,'@' || r.handle,p.name,r.units,a.id FROM op_tiktok_video_publications r JOIN op_accounts a ON a.id=r.account_id
+            JOIN op_products p ON p.id=r.product_id WHERE $scope AND r.published_day>=? AND r.published_day<? AND r.deleted=0" : '').
+        ' ORDER BY recovered_day,account,created_day,creator,product,videos',
+        $code==='tiktok' ? [...$periodParams,...$periodParams,...$periodParams] : [...$periodParams,...$periodParams]);
+    $published=$code==='tiktok' ? report_tiktok_video_total($scope,$params,'recovered_videos',[$from,$until])
+        : report_total_with_daily($recoveries,$daily,'videos','recovered_videos','recovered_day');
+    $summary[] = [tx('本期达人发布视频','Creator videos published in period'),$published??tx('待补每日数量','Daily counts needed'),tx('条','videos')];
     foreach ($recoveries as &$row) unset($row['account_id']);
     unset($row);
     foreach ($creatorFees as $currency=>$cents) {
@@ -460,9 +485,9 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
         if (count($creatorFees)>1) $label .= tx('（'.$unit.'）',' ('.$unit.')');
         $summary[] = [$label,$cents/100,$unit];
     }
+    $publicationRows=array_map(static fn(array $row): array => [$row['creator'],$row['recovered_day'],$row['product'],$row['videos']],$recoveries);
     $sections[] = report_section(tx('达人发布视频明细','Creator video publishing details'),
-        [$accountHeader,tx('发布日期','Publication date'),tx('合作登记日期','Collaboration date'),tx('达人','Creator'),
-            tx('寄样商品','Sample product'),tx('发布数量','Videos published')],$recoveries,[1=>'date',2=>'date',5=>'int'],
+        [tx('达人','Creator'),tx('发布时间','Publication time'),tx('寄样商品','Sample product'),tx('发布数量','Videos published')],$publicationRows,[3=>'int'],
         $legacy ? tx('历史达人日报的视频发布数量按日汇总列出。','Earlier outreach counts are listed as daily totals.') : '');
 }
 
