@@ -96,14 +96,14 @@ function creator_not_found(string $page,array $scope): void
         '</strong>',rec_link($page,tx('返回列表','Back to list'),$scope),'</section>';
 }
 
-function creator_pager(string $page,array $query,int $count,string $key='pg'): array
+function creator_pager(string $page,array $query,int $count,string $key='pg',int $limit=25): array
 {
-    $last=max(1,(int)ceil($count/25));
+    $last=max(1,(int)ceil($count/$limit));
     $current=min($last,max(1,rec_unsigned($_GET[$key]??'')));
     $markup='<div class="record-pager"><span>'.h(tx($count.' 条记录',$count.($count===1?' record':' records'))).'</span>';
     if ($current>1) $markup.=rec_link($page,tx('上一页','Previous'),$query+[$key=>$current-1]);
     if ($current<$last) $markup.=rec_link($page,tx('下一页','Next'),$query+[$key=>$current+1]);
-    return [($current-1)*25,$markup.'</div>'];
+    return [($current-1)*$limit,$markup.'</div>'];
 }
 
 function creator_directory_page(): void
@@ -210,66 +210,85 @@ function creator_outreach_page(): void
     creator_status($issue);
     if ($issue!==null) return;
     creator_tabs('outreach',$scope);
+    $isTiktok=$account['channel_code']==='tiktok';
+    if ($isTiktok) {
+        require_once __DIR__.'/tiktok-daily.php';
+        tiktok_daily_init();
+    }
     $mode=$_GET['mode']??'';
     if ($mode==='history') {
         creator_outreach_history($scope);
         return;
     }
     if ($mode==='daily-delete') {
-        creator_daily_form($scope,true);
+        creator_daily_form($scope,true,$isTiktok);
         return;
     }
     $id=$scope['account'];
     $edit=rec_unsigned($_GET['edit']??'');
     $remove=rec_unsigned($_GET['remove']??'');
+    if ($isTiktok && $mode==='creator') {
+        $root=rec_unsigned($_GET['deal']??0);
+        if (!$root || !creator_deal($id,$root)) creator_not_found('outreach',$scope);
+        else creator_deal_list($scope,$root);
+        return;
+    }
+    if ($isTiktok && in_array($mode,['repeat','publish'],true)) {
+        $deal=creator_deal($id,rec_unsigned($_GET['deal']??0));
+        if (!$deal || ($mode==='publish' && !$deal['contact_handle'])) creator_not_found('outreach',$scope);
+        elseif ($mode==='repeat') creator_deal_form($scope,$deal,true);
+        else creator_publication_form($scope,$deal);
+        return;
+    }
     if ($edit || $remove) {
-        $row=rec_one('SELECT w.*,c.name creator_name FROM op_creator_collaborations w
-            JOIN op_creators c ON c.id=w.creator_id WHERE w.account_id=? AND w.id=?',[$id,$edit?:$remove]);
+        $row=creator_deal($id,$edit?:$remove);
         if (!$row) creator_not_found('outreach',$scope);
-        elseif ($remove) creator_confirm('outreach',$scope,$row,'followup-delete',tx('确认删除此合作跟进记录？','Delete this collaboration?'));
+        elseif ($remove) creator_confirm('outreach',$scope,$row,'followup-delete',$row['contact_handle']!==null
+            ? $row['creator_name'].' · '.$row['created_day'].' · '.tx('确认删除这次合作、对应的发布记录和待报销单？删除首次合作还会扣减当天建联人数。','Delete this collaboration, its publications and pending claim? Removing a first deal reduces that day’s contact count.')
+            : tx('确认删除此合作跟进记录？','Delete this collaboration?'));
+        elseif ($row['contact_handle']!==null) creator_deal_form($scope,$row,false);
         else creator_followup_form($scope,$account,$row);
         return;
     }
     if ($mode==='new') {
-        if (($_GET['type']??'')==='followup') creator_followup_form($scope,$account);
-        else creator_daily_form($scope);
+        if (!$isTiktok && ($_GET['type']??'')==='followup') creator_followup_form($scope,$account);
+        else creator_daily_form($scope,false,$isTiktok);
         return;
     }
     $day=date('Y-m-d');
     $month=rec_month_bounds();
-    $isTiktok=$account['platform']!=='instagram';
-    if ($isTiktok) {
-        require_once __DIR__.'/tiktok-daily.php';
-        tiktok_daily_init();
-    }
     $source=creator_daily_source($isTiktok);
     $counts=rec_one("SELECT COALESCE(SUM(CASE WHEN day=? THEN connected END),0) daily,
         COALESCE(SUM(connected),0) monthly FROM ($source) totals WHERE day>=? AND day<?",[$day,$id,...$month]);
     ?>
-    <div class="record-summary">
+    <div class="record-summary<?=$isTiktok?' contact-summary':''?>">
       <div><span><?=h(tx('今日建联达人','New contacts today'))?></span><strong><?=(int)$counts['daily']?></strong></div>
       <div><span><?=h(tx('本月建联达人','New contacts this month'))?></span><strong><?=(int)$counts['monthly']?></strong></div>
       <?php if ($isTiktok): ?>
-        <div><span><?=h(tx('本月达人发布视频','Creator videos published this month'))?></span><strong><?=tiktok_daily_total($id,'recovered_videos',$month)?></strong></div>
+        <?php creator_deal_summary($id,$month); ?>
       <?php endif; ?>
     </div>
-    <?php creator_daily_list($scope,$source); ?>
+    <?php creator_daily_list($scope,$source,$isTiktok); ?>
+    <?php if ($isTiktok) creator_deal_list($scope); else creator_followup_list($scope); ?>
     <?php if ($isTiktok) rec_tiktok_daily_detail($scope,'recovered_videos',tx('日报达人发布视频','Daily record creator videos'),tx('发布数量（条）','Videos published')); ?>
-    <?php creator_followup_list($scope); ?>
     <?php
 }
 
-function creator_daily_list(array $scope,string $source): void
+function creator_daily_list(array $scope,string $source,bool $isTiktok): void
 {
     $id=$scope['account'];
     $count=(int)rec_scalar("SELECT COUNT(*) FROM ($source) totals",[$id]);
-    [$offset,$pager]=creator_pager('outreach',$scope,$count,'daily_pg');
-    $days=rec_all("SELECT day,connected,source FROM ($source) totals ORDER BY day DESC LIMIT 25 OFFSET ?",[$id,$offset]);
+    $limit=$isTiktok?5:25;
+    [$offset,$pager]=creator_pager('outreach',$scope,$count,'daily_pg',$limit);
+    $days=rec_all("SELECT day,connected,source FROM ($source) totals ORDER BY day DESC LIMIT ? OFFSET ?",[$id,$limit,$offset]);
     $legacy=rec_scalar('SELECT 1 FROM op_outreach WHERE account_id=? LIMIT 1',[$id]);
     ?>
     <section class="record-panel">
       <div class="panel-head"><h2><?=h(tx('每日建联','Daily creator contacts'))?></h2>
-        <?=rec_link('outreach',tx('登记建联人数','Log new contacts'),$scope+['mode'=>'new','type'=>'daily'],'record-button')?></div>
+        <div class="row-actions">
+          <?php if ($isTiktok): ?><a href="#follow-up" class="record-button secondary"><?=tx('查找已合作达人','Find returning creators')?></a><?php endif; ?>
+          <?=rec_link('outreach',$isTiktok?tx('登记建联与合作','Log contacts and collaborations'):tx('登记建联人数','Log new contacts'),$scope+['mode'=>'new','type'=>'daily'],'record-button')?>
+        </div></div>
       <?php if (!$days): ?>
         <div class="record-empty"><strong><?=h(tx('暂无每日建联记录','No daily contact records yet'))?></strong></div>
       <?php else: ?>
@@ -279,6 +298,7 @@ function creator_daily_list(array $scope,string $source): void
         <?php foreach ($days as $day): ?>
           <tr><td><?=h($day['day'])?></td><td><?=(int)$day['connected']?></td><td><div class="row-actions">
             <?php if ($day['source']==='daily'): ?>
+              <?=rec_link('outreach',tx('编辑建联','Edit contacts'),$scope+['mode'=>'new','type'=>'daily','day'=>$day['day']])?>
               <?=rec_link('tiktok-daily',tx('编辑当日日报','Edit daily record'),$scope+['day'=>$day['day']])?>
             <?php elseif ($day['source']==='contact'): ?>
               <?=rec_link('outreach',tx('编辑','Edit'),$scope+['mode'=>'new','type'=>'daily','day'=>$day['day']])?>
@@ -296,11 +316,15 @@ function creator_daily_list(array $scope,string $source): void
     <?php
 }
 
-function creator_daily_form(array $scope,bool $remove=false): void
+function creator_daily_form(array $scope,bool $remove=false,bool $isTiktok=false): void
 {
     $day=$_GET['day']??'';
     $hasDay=is_string($day) && preg_match('/^\d{4}-\d{2}-\d{2}$/D',$day);
-    $row=$hasDay ? rec_one('SELECT day,connected,ver FROM op_creator_connections WHERE account_id=? AND day=?',[$scope['account'],$day]) : [];
+    if (!$hasDay) $day=date('Y-m-d');
+    $row=$hasDay || $isTiktok ? creator_contact_day($scope['account'],$day) : [];
+    $daily=$isTiktok?tiktok_daily_find($scope['account'],$day):[];
+    $posted=($_POST['record_action']??'')==='daily-save';
+    $contactCount=$daily['connected_creators']??$row['connected']??null;
     if ($remove) {
         if (!$row) {
             creator_not_found('outreach',$scope);
@@ -309,24 +333,33 @@ function creator_daily_form(array $scope,bool $remove=false): void
         creator_daily_confirm($scope,$row);
         return;
     }
-    if (!$hasDay) $day=date('Y-m-d');
     $legacy=$row?'':rec_scalar('SELECT SUM(partnered) FROM op_outreach WHERE account_id=? AND day=?',[$scope['account'],$day]);
     $observed=$_POST['observed_day']??$day;
     $version=isset($_POST['observed_ver'])?rec_unsigned($_POST['observed_ver']):(int)($row['ver']??0);
     ?>
-    <section class="record-panel"><h2><?=h($row?tx('编辑每日建联','Edit daily contacts'):tx('登记建联人数','Log new contacts'))?></h2>
+    <?php if ($isTiktok && !$remove): ?>
+      <form class="record-filter contact-date-picker" method="get">
+        <?php foreach (['p'=>'outreach','mode'=>'new','type'=>'daily']+$scope as $key=>$value): ?><input type="hidden" name="<?=h($key)?>" value="<?=h($value)?>"><?php endforeach; ?>
+        <label class="field"><?=tx('选择建联日期','Contact date')?><input type="date" required name="day" max="<?=date('Y-m-d')?>" value="<?=h($day)?>"></label>
+        <button class="record-button secondary" type="submit"><?=tx('打开这一天','Open date')?></button>
+      </form>
+    <?php endif; ?>
+    <section class="record-panel"><h2><?=h($isTiktok?tx('建联与合作','Contacts and collaborations'):($row?tx('编辑每日建联','Edit daily contacts'):tx('登记建联人数','Log new contacts')))?></h2>
+      <?php if ($isTiktok): ?><p class="record-hint"><?=tx('只登记首次建联的达人。已合作过的达人，请在合作跟进中选择「追加合作」。','For new contacts only. For a returning creator, choose Add collaboration in follow-up.')?></p><?php endif; ?>
       <form method="post" class="record-form">
         <?php creator_action_fields('daily-save'); ?>
         <input type="hidden" name="observed_day" value="<?=h(is_string($observed)?$observed:'')?>">
         <input type="hidden" name="observed_ver" value="<?=$version?>">
+        <?php if ($isTiktok): ?><input type="hidden" name="observed_daily_ver" value="<?=$posted?rec_unsigned($_POST['observed_daily_ver']??0):(int)($daily['ver']??0)?>"><?php endif; ?>
         <div class="field-grid">
           <?php creator_control('day',tx('日期','Date'),'date',creator_saved_value('day',$row,$day)); ?>
-          <?php creator_control('connected',tx('当天新建联人数','New contacts that day'),'count',creator_saved_value('connected',$row,$legacy??'')); ?>
+          <?php creator_control('connected',tx('当天新建联人数','New contacts that day'),'count',$_POST['connected']??$contactCount??$legacy??''); ?>
+          <?php if ($isTiktok) creator_contact_fields('connected',creator_contact_rows($scope['account'],$day,$posted),rec_rel_options('product',$scope),(int)$contactCount); ?>
         </div>
         <div class="form-actions">
           <button type="submit" class="record-button"><?=h(tx('保存','Save'))?></button>
           <?=rec_link('outreach',tx('返回列表','Back to list'),$scope,'record-button secondary')?>
-          <?php if ($row) echo rec_link('outreach',tx('删除记录','Delete record'),$scope+['mode'=>'daily-delete','day'=>$row['day']],'record-danger'); ?>
+          <?php if ($row && !isset($daily['connected_creators'])) echo rec_link('outreach',tx('删除记录','Delete record'),$scope+['mode'=>'daily-delete','day'=>$row['day']],'record-danger'); ?>
         </div>
       </form>
     </section>
@@ -339,6 +372,7 @@ function creator_daily_confirm(array $scope,array $row): void
     ?>
     <section class="record-panel"><h2><?=h(tx('删除每日建联记录','Delete daily contact record'))?></h2>
       <p><?=h($row['day'].' · '.tx('新建联人数','New contacts').' '.$row['connected'])?></p>
+      <?php if (creator_first_deals($scope['account'],$row['day'])): ?><p class="record-hint"><?=tx('将同时删除当天建联生成的首单及其待报销单。','This also removes the initial collaborations and pending claims created with these contacts.')?></p><?php endif; ?>
       <?php if ($hasLegacy): ?><p class="record-hint"><?=h(tx('删除后，当天的旧版日报仍会计入建联人数。','The historical report for this date will count toward contacts after deletion.'))?></p><?php endif; ?>
       <form method="post" class="record-form">
         <?php creator_action_fields('daily-delete'); ?>
@@ -356,9 +390,10 @@ function creator_followup_list(array $scope): void
     $id=$scope['account'];
     $count=(int)rec_scalar('SELECT COUNT(*) FROM op_creator_collaborations WHERE account_id=?',[$id]);
     [$offset,$pager]=creator_pager('outreach',$scope,$count,'follow_pg');
-    $rows=rec_all('SELECT w.*,c.name creator_name,p.name product_name FROM op_creator_collaborations w
-        JOIN op_creators c ON c.id=w.creator_id LEFT JOIN op_products p ON p.id=w.product_id
-        WHERE w.account_id=? ORDER BY w.id DESC LIMIT 25 OFFSET ?',[$id,$offset]);
+    $sampleNames=creator_sample_product_names_sql('w');
+    $rows=rec_all("SELECT w.*,c.name creator_name,$sampleNames AS product_name FROM op_creator_collaborations w
+        JOIN op_creators c ON c.id=w.creator_id
+        WHERE w.account_id=? ORDER BY w.id DESC LIMIT 25 OFFSET ?",[$id,$offset]);
     ?>
     <section class="record-panel">
       <div class="panel-head"><h2><?=h(tx('合作跟进','Collaboration follow-up'))?></h2>
@@ -400,10 +435,18 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
     $paid=$_POST['paid']??(isset($row['fee_cents'])?'yes':'no');
     $fee=creator_saved_value('fee_cents',[],isset($row['fee_cents'])?number_format($row['fee_cents']/100,2,'.',''):'');
     $currency=creator_saved_value('fee_currency',$row,'USD');
-    $product=rec_unsigned(creator_saved_value('product_id',$row));
+    if (array_key_exists('product_ids_present',$_POST) || array_key_exists('product_ids',$_POST)) {
+        $submitted=$_POST['product_ids']??[];
+        $selected=is_array($submitted) ? array_map('rec_unsigned',$submitted) : [];
+    } elseif (array_key_exists('product_id',$_POST)) {
+        $selected=[rec_unsigned($_POST['product_id'])];
+    } else {
+        $selected=creator_sample_product_ids($row);
+    }
+    $selectedProducts=array_intersect_key($products,array_fill_keys($selected,true));
     $shipped=$_POST['shipped']??(!empty($row['shipped'])?'yes':'no');
     $published=$_POST['recovered']??(isset($row['recovered_day'])?'yes':'no');
-    $showProduct=isset($products[$product]);
+    $showProduct=$selectedProducts!==[];
     $showPublication=$showProduct && $published==='yes';
     $request=$_POST['request_key']??'';
     if (!is_string($request) || !preg_match('/^[a-f0-9]{32}$/D',$request)) $request=bin2hex(random_bytes(16));
@@ -431,13 +474,20 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
               <input type="number" min="0.01" max="9999999.99" step="0.01" inputmode="decimal"
                 name="fee_cents" id="f-fee_cents" value="<?=h(is_scalar($fee)?$fee:'')?>" data-required-when-visible <?=$paid==='yes'?'required':''?>>
             </div>
-            <div class="field"><label for="f-product_id"><?=h(tx('寄样产品','Sample product'))?></label>
-              <select name="product_id" id="f-product_id"><option value=""><?=h(tx('不寄样 / 暂未选择','No sample / not selected'))?></option>
-                <?php foreach ($products as $productId=>$label): ?><option value="<?=(int)$productId?>" <?=$product===(int)$productId?'selected':''?>><?=h($label)?></option><?php endforeach; ?>
-              </select>
+            <fieldset class="field-wide record-table-wrap" style="margin:0;min-inline-size:0">
+              <legend><?=h(tx('寄样产品（可多选）','Sample products (select any)'))?></legend>
+              <input type="hidden" name="product_ids_present" value="1">
+              <div class="row-actions">
+                <?php foreach ($products as $productId=>$label): ?>
+                  <label class="row-actions">
+                    <input type="checkbox" name="product_ids[]" value="<?=(int)$productId?>"<?=isset($selectedProducts[$productId])?' checked':''?>>
+                    <span><?=h($label)?></span>
+                  </label>
+                <?php endforeach; ?>
+              </div>
               <?php if (!$products): ?><small><?=h(tx('商品目录暂无可选商品。','No products in the catalog yet.'))?></small><?php endif; ?>
-            </div>
-            <div class="field-wide" data-visible-when="product_id!=" <?=$showProduct?'':'hidden'?>>
+            </fieldset>
+            <div class="field-wide" data-visible-when="product_ids[]!=" <?=$showProduct?'':'hidden'?>>
               <div class="field-grid">
                 <?php creator_control('shipped',tx('是否已寄样','Sample shipped'),'enum',$shipped,false,creator_shipment_choices()); ?>
                 <?php creator_control('recovered',tx('达人是否已发布视频','Has the creator published videos?'),'enum',$published,false,creator_return_choices()); ?>

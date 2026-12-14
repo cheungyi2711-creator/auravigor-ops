@@ -7,15 +7,25 @@ function creator_init(): void
     if ($ready) return;
     records_init();
     $check="SELECT 1 FROM sqlite_master WHERE type='table' AND name='op_creator_collaborations'";
-    $hasCurrency="SELECT 1 FROM pragma_table_info('op_creator_collaborations') WHERE name='fee_currency'";
-    if (rec_scalar($hasCurrency)) {
+    $hasContacts="SELECT 1 FROM sqlite_master WHERE type='view' AND name='op_creator_publications'";
+    if (rec_scalar($hasContacts)) {
         $ready=true;
         return;
     }
     $db=db();
-    $db->exec('BEGIN IMMEDIATE');
+    // Rebuild the parent without cascading deletes to existing samples or reimbursements.
+    $db->exec('PRAGMA foreign_keys=OFF');
+    $started=false;
     try {
-        if (!rec_scalar($check)) {
+        $db->exec('BEGIN IMMEDIATE');
+        $started=true;
+        if (rec_scalar($hasContacts)) {
+            $db->exec('COMMIT');
+            $ready=true;
+            return;
+        }
+        $existing=(bool)rec_scalar($check);
+        if (!$existing) {
             $db->exec(<<<'SQL'
 ALTER TABLE op_creators ADD COLUMN whatsapp TEXT NOT NULL DEFAULT '';
 CREATE TABLE op_creator_connections (
@@ -25,10 +35,19 @@ CREATE TABLE op_creator_connections (
     ver INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (account_id,day)
 ) WITHOUT ROWID;
-CREATE TABLE op_creator_collaborations (
+SQL);
+        }
+        $db->exec(<<<'SQL'
+CREATE TABLE op_creator_collaborations_new (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL REFERENCES op_accounts(id),
-    creator_id INTEGER NOT NULL REFERENCES op_creators(id),
+    creator_id INTEGER REFERENCES op_creators(id),
+    original_id INTEGER REFERENCES op_creator_collaborations_new(id),
+    deal_no INTEGER NOT NULL DEFAULT 1 CHECK (deal_no>=1),
+    contact_handle TEXT,
+    origin TEXT CHECK (origin IN ('foreign','domestic')),
+    registered_at TEXT,
+    agreed_videos INTEGER CHECK (agreed_videos>0),
     product_id INTEGER REFERENCES op_products(id),
     created_day TEXT NOT NULL,
     fee_cents INTEGER CHECK (fee_cents>0),
@@ -39,31 +58,72 @@ CREATE TABLE op_creator_collaborations (
     request_key TEXT NOT NULL,
     ver INTEGER NOT NULL DEFAULT 1,
     UNIQUE (account_id,request_key),
+    UNIQUE (original_id,deal_no),
+    CHECK ((original_id IS NULL AND deal_no=1) OR (original_id IS NOT NULL AND deal_no>1 AND creator_id IS NULL)),
+    CHECK ((creator_id IS NOT NULL AND contact_handle IS NULL AND origin IS NULL)
+        OR (creator_id IS NULL AND contact_handle IS NOT NULL AND origin IS NOT NULL AND product_id IS NOT NULL
+            AND agreed_videos IS NOT NULL AND registered_at IS NOT NULL)),
     CHECK (product_id IS NOT NULL OR (shipped=0 AND recovered_day IS NULL)),
     CHECK ((recovered_day IS NULL AND videos=0) OR (recovered_day IS NOT NULL AND videos>0))
 );
+SQL);
+        if ($existing) {
+            $columns=array_column(rec_all("PRAGMA table_info(op_creator_collaborations)"),'name');
+            $currency=in_array('fee_currency',$columns,true)?'fee_currency':"'USD'";
+            $db->exec(<<<SQL
+INSERT INTO op_creator_collaborations_new
+    (id,account_id,creator_id,product_id,created_day,fee_cents,fee_currency,shipped,recovered_day,videos,request_key,ver)
+SELECT id,account_id,creator_id,product_id,created_day,fee_cents,$currency,shipped,recovered_day,videos,request_key,ver
+    FROM op_creator_collaborations;
+UPDATE sqlite_sequence SET seq=MAX(seq,COALESCE((SELECT seq FROM sqlite_sequence WHERE name='op_creator_collaborations'),0))
+    WHERE name='op_creator_collaborations_new';
+DROP TABLE op_creator_collaborations;
+SQL);
+        }
+        $db->exec(<<<'SQL'
+ALTER TABLE op_creator_collaborations_new RENAME TO op_creator_collaborations;
+CREATE INDEX op_creator_work_contacts ON op_creator_collaborations(account_id,created_day) WHERE contact_handle IS NOT NULL;
+CREATE UNIQUE INDEX op_creator_first_contact ON op_creator_collaborations(account_id,contact_handle COLLATE NOCASE)
+    WHERE original_id IS NULL AND contact_handle IS NOT NULL;
 CREATE INDEX op_creator_work_directory ON op_creator_collaborations(creator_id);
 CREATE INDEX op_creator_work_product ON op_creator_collaborations(product_id);
 CREATE INDEX op_creator_work_listing ON op_creator_collaborations(account_id,id DESC);
 CREATE INDEX op_creator_work_returns ON op_creator_collaborations(account_id,recovered_day) WHERE recovered_day IS NOT NULL;
+CREATE TABLE IF NOT EXISTS op_creator_collaboration_products (
+    collaboration_id INTEGER NOT NULL REFERENCES op_creator_collaborations(id) ON DELETE CASCADE,
+    product_id INTEGER NOT NULL REFERENCES op_products(id),
+    PRIMARY KEY (collaboration_id,product_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS op_creator_collaboration_products_by_product ON op_creator_collaboration_products(product_id);
+CREATE TABLE op_creator_extra_publications (
+    collaboration_id INTEGER NOT NULL REFERENCES op_creator_collaborations(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    units INTEGER NOT NULL CHECK (units>0),
+    PRIMARY KEY (collaboration_id,day)
+) WITHOUT ROWID;
+CREATE INDEX op_creator_extra_publications_date ON op_creator_extra_publications(day);
+CREATE VIEW op_creator_publications AS
+    SELECT id,account_id,creator_id,contact_handle,created_day,product_id,recovered_day,videos
+        FROM op_creator_collaborations WHERE recovered_day IS NOT NULL
+    UNION ALL
+    SELECT w.id,w.account_id,w.creator_id,w.contact_handle,w.created_day,w.product_id,e.day,e.units
+        FROM op_creator_collaborations w JOIN op_creator_extra_publications e ON e.collaboration_id=w.id;
 SQL);
-        }
-        if (!rec_scalar($hasCurrency)) {
-            $db->exec("ALTER TABLE op_creator_collaborations ADD COLUMN fee_currency
-                TEXT NOT NULL DEFAULT 'USD' CHECK (fee_currency IN ('USD','CNY'))");
-        }
+        if ($db->query('PRAGMA foreign_key_check')->fetch()) throw new RuntimeException('Invalid collaboration references');
         $db->exec('COMMIT');
         $ready=true;
     } catch (Throwable $error) {
-        $db->exec('ROLLBACK');
+        if ($started) $db->exec('ROLLBACK');
         throw $error;
+    } finally {
+        $db->exec('PRAGMA foreign_keys=ON');
     }
 }
 
 function creator_recovered_videos(int $accountId,array $month): int
 {
     creator_init();
-    return (int)rec_scalar('SELECT COALESCE(SUM(videos),0) FROM op_creator_collaborations
+    return (int)rec_scalar('SELECT COALESCE(SUM(videos),0) FROM op_creator_publications
         WHERE account_id=? AND recovered_day>=? AND recovered_day<?',[$accountId,...$month]);
 }
 
@@ -162,6 +222,59 @@ function creator_products(array $scope,array $account): array
     return array_column($rows,'label','id');
 }
 
+function creator_sample_product_ids(array $row): array
+{
+    if (empty($row['id'])) return [];
+    $products=rec_all('SELECT product_id FROM op_creator_collaboration_products WHERE collaboration_id=?',[$row['id']]);
+    if ($products) return array_map('intval',array_column($products,'product_id'));
+    return isset($row['product_id']) ? [(int)$row['product_id']] : [];
+}
+
+function creator_sample_product_names_sql(string $alias): string
+{
+    return "COALESCE((SELECT group_concat(name, ', ') FROM (
+        SELECT product.name FROM op_creator_collaboration_products link JOIN op_products product ON product.id=link.product_id
+        WHERE link.collaboration_id=$alias.id ORDER BY product.name COLLATE NOCASE,product.id
+    )), (SELECT name FROM op_products WHERE id=$alias.product_id))";
+}
+
+function creator_sample_products_input(array $scope,array $account): array
+{
+    if (isset($_POST['product_ids_present']) || array_key_exists('product_ids',$_POST)) {
+        $values=$_POST['product_ids']??[];
+    } else {
+        $legacy=creator_field('product_id','product',tx('寄样产品','Sample products'),false);
+        $values=$legacy===null ? [] : [$legacy];
+    }
+    return creator_checked_products($values,creator_products($scope,$account));
+}
+
+function creator_checked_products(mixed $values,array $allowed): array
+{
+    if ($values===[]) return [];
+    if (!is_array($values) || !array_is_list($values)) {
+        throw new DomainException(tx('请选择有效的寄样产品。','Choose valid sample products.'));
+    }
+    $products=[];
+    foreach ($values as $value) {
+        $id=rec_unsigned($value);
+        if (!isset($allowed[$id])) {
+            throw new DomainException(tx('请选择当前合作可用的寄样产品。','Choose sample products available for this collaboration.'));
+        }
+        $products[$id]=$id;
+    }
+    return array_values($products);
+}
+
+function creator_replace_sample_products(int $collaborationId,array $products): void
+{
+    $db=db();
+    $db->prepare('DELETE FROM op_creator_collaboration_products WHERE collaboration_id=?')->execute([$collaborationId]);
+    if (!$products) return;
+    $insert=$db->prepare('INSERT INTO op_creator_collaboration_products(collaboration_id,product_id) VALUES(?,?)');
+    foreach ($products as $product) $insert->execute([$collaborationId,$product]);
+}
+
 function creator_actual_day(string $field,string $label): string
 {
     $day=creator_field($field,'date',$label);
@@ -208,8 +321,16 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
     $version=rec_unsigned($_POST['ver']??'');
     $accountId=$scope['account'];
     if ($action!=='followup-add') {
-        $old=rec_one('SELECT created_day,creator_id,fee_cents,fee_currency,ver FROM op_creator_collaborations WHERE id=? AND account_id=?',[$id,$accountId]);
+        $old=rec_one('SELECT * FROM op_creator_collaborations WHERE id=? AND account_id=?',[$id,$accountId]);
         if (!$old || (int)$old['ver']!==$version) throw creator_stale();
+        if ($old['contact_handle']!==null) {
+            if (!$syncReimbursement || $action!=='followup-delete') throw creator_stale();
+            creator_remove_deal($old,true);
+            return;
+        }
+        if (creator_has_repeats($id) && ($action==='followup-delete' || rec_unsigned($_POST['creator_id']??'')!==(int)$old['creator_id'])) {
+            throw creator_repeat_conflict();
+        }
     }
     if ($action==='followup-delete') {
         if ($syncReimbursement) reimbursement_remove_creator($id);
@@ -232,19 +353,12 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
             ? creator_field('fee_currency','enum',tx('付费币种','Payment currency'),true,creator_fee_currencies())
             : ($old['fee_currency']??'USD');
     }
-    $product=creator_field('product_id','product',tx('寄样产品','Sample product'),false);
+    $products=creator_sample_products_input($scope,$account);
+    $product=$products[0]??null;
     $shipped=0;
     $recoveredDay=null;
     $videos=0;
     if ($product!==null) {
-        $owner=rec_one('SELECT p.account_id,a.kind,c.code FROM op_products p
-            JOIN op_accounts a ON a.id=p.account_id JOIN op_channels c ON c.id=a.channel_id WHERE p.id=?',[$product]);
-        $allowed=$account['platform']==='instagram'
-            ? ($owner['code']??'')==='tiktok' && ($owner['kind']??'')==='shop'
-            : (int)($owner['account_id']??0)===$accountId;
-        if (!$allowed) {
-            throw new DomainException(tx('请选择当前合作可用的寄样产品。','Choose a sample product available for this collaboration.'));
-        }
         $shipped=creator_field('shipped','enum',tx('是否已寄样','Sample shipped'),true,creator_shipment_choices())==='yes' ? 1 : 0;
         if (creator_field('recovered','enum',tx('达人是否已发布视频','Has the creator published videos?'),true,creator_return_choices())==='yes') {
             $recoveredDay=creator_actual_day('recovered_day',tx('视频发布日期','Video publication date'));
@@ -259,13 +373,15 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
             fee_currency,shipped,recovered_day,videos,request_key) VALUES (?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(account_id,request_key) DO NOTHING');
         $insert->execute([$accountId,$creatorId,$product,$createdDay,$fee,$currency,$shipped,$recoveredDay,$videos,$key]);
-        if ($syncReimbursement && $fee!==null && $insert->rowCount()===1) {
-            reimbursement_sync_creator((int)$db->lastInsertId(),true);
-        }
+        if ($insert->rowCount()!==1) return;
+        $id=(int)$db->lastInsertId();
+        creator_replace_sample_products($id,$products);
+        if ($syncReimbursement && $fee!==null) reimbursement_sync_creator($id,true);
     } else {
         db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,created_day=?,fee_cents=?,fee_currency=?,shipped=?,
             recovered_day=?,videos=?,ver=ver+1 WHERE id=? AND account_id=?')
             ->execute([$creatorId,$product,$createdDay,$fee,$currency,$shipped,$recoveredDay,$videos,$id,$accountId]);
+        creator_replace_sample_products($id,$products);
         if ($syncReimbursement) reimbursement_sync_creator($id,$old['fee_cents']===null && $fee!==null,(int)$old['creator_id']);
     }
 }
@@ -284,9 +400,14 @@ function creator_outreach_post(): void
         records_post('outreach');
         return;
     }
-    if (!in_array($action,['daily-save','daily-delete','followup-add','followup-edit','followup-delete'],true)) throw creator_stale();
-    $syncReimbursement=($account['channel_code']??null)==='tiktok' && str_starts_with($action,'followup-');
+    $syncReimbursement=($account['channel_code']??null)==='tiktok';
+    $allowed=['daily-save','daily-delete','followup-edit','followup-delete'];
+    if ($syncReimbursement) array_push($allowed,'repeat-add','deal-edit','publication-save');
+    else $allowed[]='followup-add';
+    if (!in_array($action,$allowed,true)) throw creator_stale();
     if ($syncReimbursement) {
+        require_once __DIR__.'/tiktok-daily.php';
+        tiktok_daily_init();
         require_once __DIR__.'/reimbursements.php';
         reimbursement_init();
     }
@@ -294,8 +415,10 @@ function creator_outreach_post(): void
     $db->exec('BEGIN IMMEDIATE');
     try {
         match ($action) {
-            'daily-save'=>creator_save_day($scope['account']),
-            'daily-delete'=>creator_delete_day($scope['account']),
+            'daily-save'=>$syncReimbursement ? creator_save_contacts($scope,creator_actual_day('day',tx('日期','Date')),
+                creator_field('connected','count',tx('当天新建联人数','New creator contacts'))) : creator_save_day($scope['account']),
+            'daily-delete'=>$syncReimbursement ? creator_remove_contacts($scope) : creator_delete_day($scope['account']),
+            'repeat-add','deal-edit','publication-save'=>creator_deal_post($scope,$action),
             default=>creator_save_followup($action,$scope,$account,$syncReimbursement),
         };
         $db->exec('COMMIT');
@@ -306,4 +429,5 @@ function creator_outreach_post(): void
     creator_save_redirect('outreach',$scope,in_array($action,['daily-delete','followup-delete'],true));
 }
 
+require_once __DIR__.'/creator-contacts.php';
 require_once __DIR__.'/creator-views.php';

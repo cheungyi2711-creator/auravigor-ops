@@ -82,6 +82,119 @@ if (reimbursementBatch) {
     updateSelection();
 }
 
+for (const box of document.querySelectorAll('[data-contact-count]')) {
+    const form = box.closest('form');
+    const count = form.elements.namedItem(box.dataset.contactCount);
+    const list = box.querySelector('[data-contact-list]');
+    const history = box.querySelector('[data-contact-history]');
+    const warning = box.querySelector('[data-contact-warning]');
+    const template = box.querySelector('template');
+    const en = document.documentElement.lang === 'en';
+    const field = (row, key) => row.querySelector('[name$="[' + key + ']"]');
+    const rows = [...list.children];
+    const saved = rows.filter(row => Number(field(row, 'id').value) > 0);
+    let historical = history && Number(count.value) === Number(box.dataset.historical);
+    const updateRow = row => {
+        const paid = field(row, 'paid').value;
+        row.querySelector('[data-contact-fee-note]').hidden = paid !== 'yes';
+        for (const key of ['fee_currency', 'fee_cents']) {
+            const input = field(row, key);
+            input.closest('label').hidden = input.disabled = paid !== 'yes';
+            input.required = paid === 'yes';
+        }
+        const samples = row.querySelector('.contact-samples');
+        samples.hidden = samples.disabled = paid === '';
+        const first = samples.querySelector('input');
+        if (first) {
+            first.required = Boolean(paid) && !samples.querySelector(':checked');
+            first.setCustomValidity(first.required ? (en ? 'Select at least one sample product.' : '请至少选择一款寄样产品。') : '');
+        }
+        field(row, 'paid').setCustomValidity(paid && !first ? (en ? 'Add a product first.' : '请先添加商品。') : '');
+    };
+    const validateNames = () => {
+        const used = new Set();
+        for (const row of list.children) {
+            const input = field(row, 'handle');
+            const name = input.value.trim().replace(/^@/, '').toLowerCase();
+            input.setCustomValidity(name && used.has(name) ? (en ? 'Duplicate creator username.' : '达人用户名重复了。') : '');
+            used.add(name);
+        }
+    };
+    const resize = () => {
+        const size = Number(count.value);
+        const tooMany = !historical && size > 100;
+        count.setCustomValidity(tooMany ? (en ? 'Enter at most 100 creators per day.' : '每天最多登记 100 位达人。') : '');
+        if (history) history.hidden = !historical;
+        if (historical || tooMany || !Number.isInteger(size) || size < 0) return;
+        // Keep detached rows so temporarily clearing the number doesn't erase any details.
+        while (list.children.length > size) list.lastElementChild.remove();
+        for (let i = 0; i < size; i++) {
+            const row = rows[i] ??= template.content.firstElementChild.cloneNode(true);
+            if (!list.contains(row)) list.append(row);
+            row.querySelector('[data-contact-index]').textContent = String(i + 1);
+            for (const control of row.querySelectorAll('[name]')) {
+                control.name = control.name.replace(/^contacts\[\d+\]/, 'contacts[' + i + ']');
+            }
+            updateRow(row);
+        }
+        warning.hidden = !saved.some(row => !list.contains(row));
+        validateNames();
+    };
+    count.addEventListener('input', () => {
+        historical = false;
+        resize();
+    });
+    history?.querySelector('button').addEventListener('click', () => {
+        count.dispatchEvent(new Event('input', {bubbles: true}));
+        list.querySelector('[name$="[handle]"]')?.focus();
+    });
+    list.addEventListener('click', event => {
+        const button = event.target.closest('[data-contact-remove]');
+        if (!button) return;
+        const row = button.closest('.contact-card');
+        const index = rows.indexOf(row);
+        rows.splice(index, 1);
+        row.remove();
+        count.value = String(list.children.length);
+        count.dispatchEvent(new Event('input', {bubbles: true}));
+        const next = list.children[index] ?? list.lastElementChild;
+        (next ? field(next, 'handle') : count).focus();
+    });
+    const refresh = event => {
+        const row = event.target.closest('.contact-card');
+        if (!row) return;
+        if (event.target === field(row, 'handle')) validateNames();
+        else {
+            if (event.target === field(row, 'origin')) {
+                field(row, 'fee_currency').value = event.target.value === 'domestic' ? 'CNY' : 'USD';
+            }
+            updateRow(row);
+        }
+    };
+    list.addEventListener('input', refresh);
+    list.addEventListener('change', refresh);
+    form.addEventListener('submit', event => {
+        if (!warning.hidden && !window.confirm(warning.textContent.trim())) event.preventDefault();
+    });
+    // Pack the contact rows on large forms to avoid PHP truncating multi-product submissions.
+    form.addEventListener('formdata', ({formData}) => {
+        const entries = [...formData];
+        if (entries.length <= 800 || !list.children.length) return;
+        const contacts = [];
+        for (const [name, value] of entries) {
+            const match = name.match(/^contacts\[(\d+)\]\[(\w+)\](\[\])?$/);
+            if (!match) continue;
+            const [, index, key, multiple] = match;
+            const row = contacts[index] ??= {};
+            if (multiple) (row[key] ??= []).push(value);
+            else row[key] = value;
+            formData.delete(name);
+        }
+        formData.set('contacts_json', JSON.stringify(contacts));
+    });
+    resize();
+}
+
 for (const form of document.querySelectorAll('[data-tiktok-daily-form]')) {
     const submit = form.querySelector('button[type="submit"]');
     const status = form.querySelector('[data-daily-validation]');
@@ -145,11 +258,16 @@ for (const form of document.forms) {
     const initiallyDisabled = new Set([...fields].filter(field => field.disabled));
     const update = () => {
         for (const section of sections) {
-            const rule = section.dataset.visibleWhen.match(/^([a-z_][a-z0-9_]*)(!?=)(.*)$/);
+            const rule = section.dataset.visibleWhen.match(/^([a-z_][a-z0-9_]*(?:\[\])?)(!?=)(.*)$/);
             if (!rule) continue;
             const [, name, operator, expected] = rule;
-            const control = form.elements.namedItem(name);
-            const matches = (control?.value ?? '') === expected;
+            let matches;
+            if (name.endsWith('[]')) {
+                const checked = [...form.elements].filter(field => field.name === name && field.checked);
+                matches = expected === '' ? checked.length === 0 : checked.some(field => field.value === expected);
+            } else {
+                matches = (form.elements.namedItem(name)?.value ?? '') === expected;
+            }
             section.hidden = operator === '=' ? !matches : matches;
         }
         for (const field of fields) {
@@ -158,6 +276,36 @@ for (const form of document.forms) {
         }
     };
     form.addEventListener('change', update);
+    update();
+}
+
+for (const form of document.querySelectorAll('[data-publications]')) {
+    const editor = form.querySelector('.publication-editor');
+    const list = editor.querySelector('[data-post-list]');
+    const warning = form.querySelector('[data-post-warning]');
+    const status = form.elements.namedItem('recovered');
+    const update = () => {
+        editor.hidden = editor.disabled = status.value !== 'yes';
+        warning.hidden = !editor.disabled || form.dataset.wasPublished !== '1';
+        for (const button of list.querySelectorAll('[data-remove-post]')) {
+            button.hidden = list.children.length === 1;
+        }
+    };
+    status.addEventListener('change', update);
+    editor.querySelector('[data-add-post]').addEventListener('click', () => {
+        list.append(editor.querySelector('template').content.cloneNode(true));
+        update();
+        list.lastElementChild.querySelector('input').focus();
+    });
+    list.addEventListener('click', event => {
+        const remove = event.target.closest('[data-remove-post]');
+        if (!remove || list.children.length < 2) return;
+        remove.closest('.publication-line').remove();
+        update();
+    });
+    form.addEventListener('submit', event => {
+        if (!warning.hidden && !window.confirm(warning.textContent.trim())) event.preventDefault();
+    });
     update();
 }
 

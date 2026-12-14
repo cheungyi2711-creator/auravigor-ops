@@ -5,6 +5,7 @@ function rec_heading(array $def,string $key): string
 {
     if ($key==='start_date') return tx('计划日期','Plan dates');
     return $def['fields'][$key]['label'] ?? match ($key) {
+        'plan_ownership'=>tx('计划归属','Plan ownership'),
         'account_count'=>tx('账号数','Accounts'), 'sku_count'=>tx('货品数','Items'),
         'total_cents'=>isset($def['fields']['advance_cents'])
             ? tx('刷单费用（RMB）','Order fees (RMB)')
@@ -31,7 +32,7 @@ function rec_display(string $page,string $key,array $row,array $def): string
         $symbol=$page==='orders' && in_array($key,['unit_cents','total_cents','recovered_cents'],true) ? '¥' : '$';
         return rec_cash((int)$v,$symbol);
     }
-    if ($key==='start_date' && $page==='plans') return rec_plan_range($row['period'],$v);
+    if ($key==='start_date' && $page==='plans') return rec_plan_range($row['period'],rec_plan_last_period($row));
     if ($key==='day' && ($row['period']??null)==='month') return substr($v,0,7);
     if ($key==='day' && $page==='sales' && $row['period']==='week') {
         return $v.'–'.(new DateTimeImmutable($v))->modify('+6 days')->format('Y-m-d');
@@ -233,7 +234,6 @@ function rec_filter_controls(string $page,array $query): void
 function rec_table(string $page,array $def,array $rows,array $query): void
 {
     $cols=$def['cols'];
-    if ($page==='plans' && isset($def['fields']['plan_ownership'])) array_splice($cols,2,0,['plan_ownership']);
     echo '<div class="record-table-wrap"><table class="record-table"><thead><tr>';
     foreach ($cols as $k) echo '<th scope="col">'.h(rec_heading($def,$k)).'</th>';
     echo '<th scope="col">'.h(tx('操作','Actions')).'</th></tr></thead><tbody>';
@@ -247,6 +247,9 @@ function rec_table(string $page,array $def,array $rows,array $query): void
             elseif ($k==='plan_ownership') echo '<span class="record-chip">'.h($display).'</span>';
             elseif (in_array($k,['status','tier','kind','paid','period'],true)) echo '<span class="record-chip '.h((string)$row[$k]).'">'.h($display).'</span>';
             else echo nl2br(h($display),false);
+            if ($page==='plans' && $k==='start_date' && rec_plan_last_period($row)!==$row['start_date']) {
+                echo '<br><small class="muted">'.h(tx('原计划 ','Originally ').rec_plan_range($row['period'],$row['start_date'])).'</small>';
+            }
             echo '</td>';
         }
         echo '<td><div class="row-actions">'.rec_link($page,tx('编辑','Edit'),$query+['edit'=>$row['id']]).
@@ -309,13 +312,14 @@ function rec_form(string $page,array $def,array $query,int $edit,string $storage
         };
         echo '<p class="record-hint">'.h($hint).'</p>';
     }
-    if ($page==='plans') echo '<p class="record-hint">'.h($edit
-        ? tx('完成时可填备注，未完成时可填原因。','Add completion notes or a reason if the plan is unfinished.')
-        : tx('新计划默认进行中。周计划按周一至周五显示。','New plans start in progress. Weekly plans display Monday to Friday.')).'</p>';
-    if ($page==='plans' && !empty($existing['is_tiktok_shared'])) {
+    if ($page==='plans') echo '<p class="record-hint">'.h(tx(
+        '进行中的计划会自动结转到下一周或下个月。标记「已完成」或「未完成」后停止结转。',
+        'In-progress plans carry forward to the next week or month. Mark a plan Completed or Unfinished to stop it from carrying forward.'
+    )).'</p>';
+    if ($page==='plans' && in_array('plan_ownership',$def['cols'],true)) {
         echo '<p class="record-hint">'.h(tx(
-            '内容和状态会同步到两家店铺。改为「仅当前店铺」会将计划移出另一家店铺。',
-            'Content and status updates appear in both stores. Switching to “This store only” removes the plan from the other store.'
+            '两个 TikTok 店铺共用这条计划。任一店铺更新内容或状态，两店同步。',
+            'Both TikTok stores share this plan. Updates from either store appear in both.'
         )).'</p>';
     }
     if (isset($def['fields']['advance_cents'])) {
@@ -329,7 +333,6 @@ function rec_form(string $page,array $def,array $query,int $edit,string $storage
     $defaults=['channel_id'=>$query['channel']??'', 'warehouse_id'=>$query['warehouse']??'', 'account_id'=>$query['account']??''];
     if ($page==='plans') {
         if (isset($query['period'])) $defaults['period']=$query['period'];
-        $defaults['plan_ownership']='store';
     }
     $currentStatus=$_POST['status']??$existing['status']??'open';
     $assignShop=$edit && isset($query['channel'],$query['legacy']);
@@ -348,7 +351,6 @@ function rec_form(string $page,array $def,array $query,int $edit,string $storage
         if (isset($_POST[$key])) $value=$_POST[$key];
         elseif ($edit) {
             $value=$existing[$key]??'';
-            if ($key==='plan_ownership') $value=empty($existing['is_tiktok_shared'])?'store':'shared';
             if ($key==='name' && $page==='warehouses') $value=rec_warehouse_name($value);
             if ($key==='name' && $page==='channels') $value=rec_channel_name($value,$existing['code']);
             if ($value!==null && in_array($t,['amount','money'],true)) $value=number_format($value/100,2,'.','');

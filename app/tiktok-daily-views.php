@@ -71,24 +71,29 @@ function tiktok_daily_form(array $query,array $row,array $metrics,array $legacy,
     $posted=($_POST['record_action']??'')==='save';
     $version=rec_unsigned($posted ? ($_POST['ver']??'') : ($row['ver']??0));
     $checks=$posted && is_array($_POST['complete_plan']??null) ? $_POST['complete_plan'] : [];
+    $connection=creator_contact_day($query['account'],$query['day']);
+    $contactCount=$row['connected_creators']??$connection['connected']??'';
+    $contactVersion=$posted?rec_unsigned($_POST['observed_ver']??0):($connection['ver']??0);
     ?>
     <form class="record-form" method="post" action="<?=h(rec_url('tiktok-daily',$query))?>" data-tiktok-daily-form>
       <?=csrf_field()?>
       <input type="hidden" name="record_action" value="save">
       <input type="hidden" name="day" value="<?=h($query['day'])?>">
       <input type="hidden" name="ver" value="<?=h($version)?>">
+      <input type="hidden" name="observed_ver" value="<?=h($contactVersion)?>">
       <section class="record-panel">
         <h2><?=tx('当日数据','Daily totals')?> · <?=h($query['day'])?></h2>
         <p class="record-hint"><?=tx('请填写各项当天合计。当天没有发生的项目填 0。','Enter a total for every field. Use 0 for any item with no activity that day.')?></p>
         <div class="field-grid">
           <?php foreach ($metrics as $field=>$label):
               $isMoney=in_array($field,['ad_topup_cents','sales_amount_cents'],true);
-              $saved=$row[$field]??'';
+              $saved=$field==='connected_creators'?$contactCount:($row[$field]??'');
               $fallback=$legacy[$field]??null;
               $detail=$fallback;
               $help=match ($field) {
                   'owned_videos_published'=>tx('按自营视频的实际发布日期登记。','Count in-house videos on their actual publication date.'),
-                  'recovered_videos'=>tx('按达人视频的实际发布日期登记。','Count creator videos on their actual publication date.'),
+                  'recovered_videos'=>tx('按实际发布日期填当天总数。已在合作跟进登记的发布数量不会重复相加。','Enter the daily total. Videos in follow-up are not added twice.'),
+                  'connected_creators'=>tx('只填新建联人数。追加合作在「每日达人数据」登记。','First contacts only. Log repeats under Daily creator activity.'),
                   'ad_topup_cents'=>tx('填写当天到账的广告充值总额（USD）。广告实际扣费以平台消耗记录为准。',
                       'Enter the total credited to the ad account that day (USD). Use the platform spend records for actual ad charges.'),
                   'sales_amount_cents'=>tx('填写当天的销售额（USD），商品退款在下方单独登记。',
@@ -119,6 +124,7 @@ function tiktok_daily_form(array $query,array $row,array $metrics,array $legacy,
               <?php endif; ?>
             </div>
           <?php endforeach; ?>
+          <?php creator_contact_fields('connected_creators',creator_contact_rows($query['account'],$query['day'],$posted),$products,(int)$contactCount); ?>
         </div>
       </section>
       <?php tiktok_daily_refund_fields($query,$row,$refunds,$products,$posted); ?>

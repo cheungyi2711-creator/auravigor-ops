@@ -7,7 +7,7 @@ function records_init(): void
     if ($ready) return;
     $db = db();
     $db->exec('PRAGMA foreign_keys=ON');
-    if ((int)$db->query('PRAGMA user_version')->fetchColumn() >= 11) {
+    if ((int)$db->query('PRAGMA user_version')->fetchColumn() >= 12) {
         $ready = true;
         return;
     }
@@ -282,6 +282,23 @@ ALTER TABLE op_tiktok_weekly_results RENAME TO op_tiktok_weekly_ad_spend;
 PRAGMA user_version=11;
 SQL);
         }
+        if ((int)$db->query('PRAGMA user_version')->fetchColumn() < 12) {
+            $db->exec(<<<'SQL'
+ALTER TABLE op_plans ADD COLUMN closed_on TEXT;
+INSERT OR IGNORE INTO op_tiktok_shared_plan_stores(plan_id,account_id)
+    SELECT plan.id,shop.id
+    FROM op_plans plan
+    LEFT JOIN op_accounts owner ON owner.id=plan.account_id
+    JOIN op_channels channel ON channel.id=COALESCE(plan.channel_id,owner.channel_id) AND channel.code='tiktok'
+    JOIN op_accounts shop ON shop.channel_id=channel.id AND shop.kind='shop';
+UPDATE op_plans
+    SET channel_id=(SELECT id FROM op_channels WHERE code='tiktok'), account_id=NULL, ver=ver+1
+    WHERE (account_id IS NOT NULL OR channel_id IS NULL)
+    AND COALESCE(channel_id,(SELECT channel_id FROM op_accounts WHERE id=op_plans.account_id))=(SELECT id FROM op_channels WHERE code='tiktok')
+    AND EXISTS (SELECT 1 FROM op_tiktok_shared_plan_stores WHERE plan_id=op_plans.id);
+PRAGMA user_version=12;
+SQL);
+        }
         $db->exec('COMMIT');
         $ready = true;
     } catch (Throwable $e) {
@@ -320,10 +337,23 @@ function rec_plan_start(string $period, string $day = 'today'): string
     return $period === 'month' ? $date->format('Y-m-01') : $date->modify('monday this week')->format('Y-m-d');
 }
 
+function rec_plan_end(string $period,string $start): string
+{
+    $first=new DateTimeImmutable($start);
+    return $first->modify($period==='month' ? 'last day of this month' : '+4 days')->format('Y-m-d');
+}
+
+function rec_plan_last_period(array $plan): string
+{
+    $start=$plan['start_date'];
+    $lastDay=$plan['status']==='open' ? date('Y-m-d') : ($plan['closed_on']??null);
+    return $lastDay===null ? $start : max($start,rec_plan_start($plan['period'],$lastDay));
+}
+
 function rec_plan_range(string $period,string $start): string
 {
     $first=new DateTimeImmutable($start);
-    $last=$period==='month' ? $first->modify('last day of this month') : $first->modify('+4 days');
+    $last=new DateTimeImmutable(rec_plan_end($period,$start));
     return $first->format('Y.m.d').'–'.$last->format($first->format('Y')===$last->format('Y')?'m.d':'Y.m.d');
 }
 

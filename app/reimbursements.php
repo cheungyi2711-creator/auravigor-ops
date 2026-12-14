@@ -184,9 +184,9 @@ function reimbursement_sync_creator(int $collaborationId,bool $newFee,?int $prev
 {
     $entry=reimbursement_creator_entry($collaborationId);
     if (!$entry && !$newFee) return;
-    $record=rec_one("SELECT w.account_id,w.creator_id,w.created_day,w.fee_cents,w.fee_currency,a.channel_id,
-        COALESCE(NULLIF(c.handle,''),c.name) creator
-        FROM op_creator_collaborations w JOIN op_creators c ON c.id=w.creator_id
+    $record=rec_one("SELECT w.account_id,w.creator_id,w.contact_handle,w.created_day,w.fee_cents,w.fee_currency,a.channel_id,
+        COALESCE(w.contact_handle || ' · 第' || w.deal_no || '次合作',NULLIF(c.handle,''),c.name) creator
+        FROM op_creator_collaborations w LEFT JOIN op_creators c ON c.id=w.creator_id AND c.account_id=w.account_id
         JOIN op_accounts a ON a.id=w.account_id JOIN op_channels ch ON ch.id=a.channel_id
         WHERE w.id=? AND ch.code='tiktok' AND a.kind='shop'",[$collaborationId]);
     if (!$record) throw new LogicException('Missing TikTok creator collaboration for reimbursement');
@@ -207,7 +207,8 @@ function reimbursement_sync_creator(int $collaborationId,bool $newFee,?int $prev
         return;
     }
     $feeChanged=$entry['day']!==$day || (int)$entry['amount_cents']!==$amount || $entry['currency']!==$currency;
-    $creatorChanged=$previousCreatorId!==null && $previousCreatorId!==(int)$record['creator_id'];
+    $creatorChanged=$record['contact_handle']!==null ? $entry['title']!==$title
+        : ($previousCreatorId!==null && $previousCreatorId!==(int)$record['creator_id']);
     if ($entry['reimbursed_day']!==null && ($feeChanged || $creatorChanged)) {
         throw new DomainException(tx('这笔达人费用已报销。更正金额、币种、日期或达人前，请在报销表转回待报销。','This creator fee was reimbursed. Move it to pending before correcting the amount, currency, date, or creator.'));
     }

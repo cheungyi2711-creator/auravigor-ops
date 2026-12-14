@@ -54,6 +54,40 @@ function tiktok_video_totals_save(int $accountId,string $week,int $version,?int 
         ->execute([$accountId,$week,$creators,$owned,random_int(1,PHP_INT_MAX)]);
 }
 
+// Count each publication once on its own date, regardless of sample count.
+function tiktok_video_creator_details(int $accountId,array $bounds): array
+{
+    require_once __DIR__.'/creator-work.php';
+    creator_init();
+    $details=rec_all('SELECT day,SUM(videos) AS videos,MAX(from_contact) AS from_contact FROM (
+            SELECT recovered_day AS day,videos,contact_handle IS NOT NULL AS from_contact
+            FROM op_creator_publications
+            WHERE account_id=:account AND recovered_day>=:first AND recovered_day<:until
+            UNION ALL SELECT day,videos,0 FROM op_outreach
+            WHERE account_id=:account AND day>=:first AND day<:until
+            UNION ALL SELECT published_day,units,0 FROM op_tiktok_video_publications
+            WHERE account_id=:account AND published_day>=:first AND published_day<:until AND deleted=0
+        ) GROUP BY day',['account'=>$accountId,'first'=>$bounds[0],'until'=>$bounds[1]]);
+    return array_column($details,null,'day');
+}
+
+// Keep the original daily inputs editable. Only adjust the displayed rows.
+function tiktok_video_effective_daily_rows(array $rows,?int $accountId=null,string $field='recovered_videos'): array
+{
+    if (!$rows) return [];
+    $days=array_column($rows,'day');
+    $bounds=[min($days),(new DateTimeImmutable(max($days)))->modify('+1 day')->format('Y-m-d')];
+    $byAccount=[];
+    foreach ($rows as &$row) {
+        $shop=$accountId??(int)$row['account_id'];
+        $byAccount[$shop]??=tiktok_video_creator_details($shop,$bounds);
+        $detail=$byAccount[$shop][$row['day']]??null;
+        if ($detail && $detail['from_contact']) $row[$field]=max((int)$row[$field],(int)$detail['videos']);
+    }
+    unset($row);
+    return $rows;
+}
+
 function tiktok_video_period_total(int $accountId,string $metric,array $bounds): ?int
 {
     if (!in_array($metric,['recovered_videos','owned_videos_published'],true)) throw new LogicException('Invalid video metric');
@@ -61,14 +95,13 @@ function tiktok_video_period_total(int $accountId,string $metric,array $bounds):
         WHERE account_id=? AND day>=? AND day<? AND $metric IS NOT NULL",[$accountId,...$bounds]);
     $savedDays=array_column($daily,'value','day');
     $days=$savedDays;
+    $details=[];
     if ($metric==='recovered_videos') {
-        $details=rec_all('SELECT recovered_day AS day,videos AS value FROM op_creator_collaborations
-            WHERE account_id=? AND recovered_day>=? AND recovered_day<?
-            UNION ALL SELECT day,videos AS value FROM op_outreach WHERE account_id=? AND day>=? AND day<?
-            UNION ALL SELECT published_day AS day,units AS value FROM op_tiktok_video_publications WHERE account_id=? AND published_day>=? AND published_day<? AND deleted=0',
-            [$accountId,...$bounds,$accountId,...$bounds,$accountId,...$bounds]);
-        foreach ($details as $row) {
-            if (!array_key_exists($row['day'],$savedDays)) $days[$row['day']]=($days[$row['day']]??0)+(int)$row['value'];
+        $details=tiktok_video_creator_details($accountId,$bounds);
+        foreach ($details as $day=>$row) {
+            if (!isset($savedDays[$day]) || $row['from_contact']) {
+                $days[$day]=max((int)($savedDays[$day]??0),(int)$row['videos']);
+            }
         }
     }
     $total=$metric==='recovered_videos' || $days ? array_sum($days) : null;
@@ -82,10 +115,16 @@ function tiktok_video_period_total(int $accountId,string $metric,array $bounds):
             }
             continue;
         }
+        $dailyTotal=0;
+        $hasContact=false;
         foreach ($days as $day=>$value) {
-            if ($day>=$week['week_start'] && $day<$week['end_day']) $total-=(int)$value;
+            if ($day<$week['week_start'] || $day>=$week['end_day']) continue;
+            $dailyTotal+=(int)$value;
+            if (!empty($details[$day]['from_contact'])) $hasContact=true;
         }
-        $total=($total??0)+(int)$week['value'];
+        $weekTotal=(int)$week['value'];
+        if ($hasContact) $weekTotal=max($weekTotal,$dailyTotal);
+        $total=($total??0)-$dailyTotal+$weekTotal;
     }
     return $total;
 }
@@ -98,8 +137,8 @@ function tiktok_video_totals_form(array $scope,string $week): void
     ?>
     <section class="record-panel">
       <h2><?=tx('视频发布周合计','Weekly video publishing totals')?></h2>
-      <p class="record-hint"><?=tx('只有整周数量时在这里补录。这周的报表采用该合计，留空的项目沿用每日记录及达人明细。跨月时需补每日数量后才能按月拆分。',
-          'Use this form for whole-week counts. Reports use these weekly totals. Blank fields use daily records and creator details. A week crossing months needs daily counts for a monthly split.')?></p>
+      <p class="record-hint"><?=tx('只有整周数量时在这里补录，留空则按每日记录和达人明细汇总。若本周有建联达人发布视频，周报取达人周合计与逐日统计中的较大值。跨月时需补每日数量才能按月拆分。',
+          'Enter whole-week totals here or leave blank to use daily counts and details. For weeks with videos from logged contacts, the higher of the weekly and summed daily creator counts applies. Weeks crossing months need daily counts for a monthly split.')?></p>
       <?php if (($_GET['saved']??'')==='videos'): ?><p class="record-notice" role="status"><?=tx('视频周合计已保存。','Weekly video totals saved.')?></p><?php endif; ?>
       <form method="post" class="record-form" action="<?=h(rec_url('ad-spend',$scope+['date'=>$week]))?>">
         <?=csrf_field()?>

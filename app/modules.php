@@ -194,22 +194,16 @@ function rec_scope(string $page): array
     return ['channel'=>$channel,'account'=>$account];
 }
 
+function rec_is_tiktok_plan_scope(string $page,array $scope): bool
+{
+    return $page==='plans' && $scope['account'] &&
+        rec_scalar("SELECT 1 FROM op_channels WHERE id=? AND code='tiktok'",[$scope['channel']]);
+}
+
 function rec_scoped_def(string $page,array $scope): ?array
 {
     $def=rec_defs()[$page]??null;
-    if ($page==='plans' && $scope['account'] &&
-        rec_scalar("SELECT 1 FROM op_channels WHERE id=? AND code='tiktok'",[$scope['channel']])) {
-        $def['fields']=array_slice($def['fields'],0,2,true)+[
-            'plan_ownership'=>[
-                'label'=>tx('计划归属','Plan ownership'),
-                'type'=>'enum','required'=>true,
-                'choices'=>[
-                    'store'=>tx('仅当前店铺','This store only'),
-                    'shared'=>tx('两个店铺共同','Shared by both stores'),
-                ],
-            ],
-        ]+$def['fields'];
-    }
+    if (rec_is_tiktok_plan_scope($page,$scope)) array_splice($def['cols'],2,0,['plan_ownership']);
     if ($page==='sales' && $scope['account'] &&
         rec_scalar("SELECT 1 FROM op_channels WHERE id=? AND code='tiktok'",[$scope['channel']])) {
         $frequency=$def['fields']['period']['choices'];
@@ -344,7 +338,10 @@ function rec_filters(string $page): array
         $period=$_GET['period'];
         $conditions[]='r.period=?'; $params[]=$period; $query['period']=$period;
         if (($_GET['scope']??'')==='current') {
-            $conditions[]='r.start_date=?'; $params[]=rec_plan_start($period); $query['scope']='current';
+            $currentStart=rec_plan_start($period);
+            $conditions[]="r.start_date<=? AND (r.status='open' OR r.start_date=? OR r.closed_on>=?)";
+            array_push($params,$currentStart,$currentStart,$currentStart);
+            $query['scope']='current';
         }
     }
     return [$conditions ? ' WHERE '.implode(' AND ',$conditions) : '',$params,$query];
@@ -469,7 +466,7 @@ function records_post(string $page): void
     if ($issue!=='') throw new DomainException($issue);
     $storage=rec_storage_page($page,$scope);
     $def=rec_scoped_def($storage,$scope);
-    $ownershipField=$def['fields']['plan_ownership']??null;
+    $sharedPlan=rec_is_tiktok_plan_scope($storage,$scope);
     $action=$_POST['record_action'] ?? null;
     if (!$def || !in_array($action,['add','edit','delete'],true)) throw new DomainException(tx('操作无效。','Invalid action.'));
     $id=$action==='add' ? 0 : rec_unsigned($_POST['rid']??'');
@@ -490,7 +487,7 @@ function records_post(string $page): void
             throw new DomainException(tx('这条记录已被修改或删除。请返回列表，重新打开记录。','This record changed or was removed. Reopen it from the list.'));
         }
         $wasShared=!empty($source['is_tiktok_shared']);
-        if ($wasShared && !$ownershipField) {
+        if ($wasShared && !$sharedPlan) {
             throw new DomainException(tx('请从参与的 TikTok 店铺打开这条共同计划。','Open this shared plan from a participating TikTok store.'));
         }
         if ($action==='delete') {
@@ -499,7 +496,6 @@ function records_post(string $page): void
         } else {
             $row=[];
             foreach ($def['fields'] as $key=>$f) {
-                if ($key==='plan_ownership') continue;
                 if ($storage==='plans' && $action==='add' && in_array($key,['status','reason','completed_note'],true)) continue;
                 $fixed=match ($key) {
                     'channel_id' => $scope['channel'] && in_array($storage,['channel_sales','ads','orders','plans'],true) ? (string)$scope['channel'] : null,
@@ -511,14 +507,9 @@ function records_post(string $page): void
             }
             $row=rec_assign_scope($storage,$row,$scope,$action==='add');
             $sharedMembers=[];
-            $shared=false;
-            if ($ownershipField) {
-                $ownership=rec_parse_field($ownershipField,$_POST['plan_ownership']??($wasShared?'shared':'store'));
-                $shared=$ownership==='shared';
-                if ($shared) {
-                    if (!$wasShared) $sharedMembers=rec_tiktok_plan_members($scope);
-                    $row['account_id']=null;
-                }
+            if ($sharedPlan) {
+                if (!$wasShared) $sharedMembers=rec_tiktok_plan_members($scope);
+                $row['account_id']=null;
             }
             if (isset($def['fields']['advance_cents'])) {
                 foreach (['advance_cents','recovered_cents'] as $key) {
@@ -569,6 +560,11 @@ function records_post(string $page): void
             if ($page==='plans') {
                 $row['start_date']=rec_plan_start($row['period'],$row['start_date']);
                 if ($action==='add') $row['status']='open';
+                $row['closed_on']=match (true) {
+                    $row['status']==='open' => null,
+                    ($source['status']??null)==='open' => date('Y-m-d'),
+                    default => $source['closed_on']??null,
+                };
                 if ($row['status']!=='missed') $row['reason']=$source['reason']??'';
                 if ($row['status']!=='done') $row['completed_note']=$source['completed_note']??'';
             }
@@ -582,9 +578,6 @@ function records_post(string $page): void
                 $sql='UPDATE '.$table.' SET '.implode('=?,',$cols).'=?,ver=ver+1 WHERE id=?';
                 $db->prepare($sql)->execute([...array_values($row),$id]);
             }
-            if ($wasShared && !$shared) {
-                $db->prepare('DELETE FROM op_tiktok_shared_plan_stores WHERE plan_id=?')->execute([$id]);
-            }
             if ($sharedMembers) {
                 $addMember=$db->prepare('INSERT INTO op_tiktok_shared_plan_stores(plan_id,account_id) VALUES(?,?)');
                 foreach ($sharedMembers as $member) $addMember->execute([$id,$member]);
@@ -594,7 +587,7 @@ function records_post(string $page): void
         if ($storage==='plans' && preg_match('/^(.{120})./us',$detail,$preview)) $detail=$preview[1].'…';
         $activityAccount=$row['account_id']??($page==='sales' && isset($row['product_id'])
             ? rec_scalar('SELECT account_id FROM op_products WHERE id=?',[$row['product_id']]) : null);
-        if ($ownershipField && $activityAccount===null) $activityAccount=$scope['account'];
+        if ($sharedPlan && $activityAccount===null) $activityAccount=$scope['account'];
         $activityChannel=$row['channel_id']??($activityAccount
             ? rec_scalar('SELECT channel_id FROM op_accounts WHERE id=?',[$activityAccount]) : null);
         $db->prepare('INSERT INTO op_activity (page,rid,day,title,detail,scope_channel,scope_account) VALUES (?,?,?,?,?,?,?)
@@ -610,7 +603,7 @@ function records_post(string $page): void
     }
     if ($page==='plans' && $action!=='delete') {
         if (isset($query['period']) && $query['period']!==$row['period']) unset($query['period'],$query['scope']);
-        if (isset($query['scope']) && $row['start_date']!==rec_plan_start($row['period'])) unset($query['scope']);
+        if (isset($query['scope']) && rec_plan_last_period($row)!==rec_plan_start($row['period'])) unset($query['scope']);
     }
     if ($action==='edit' && isset($query['channel'],$query['legacy']) && !empty($row['account_id'])) {
         unset($query['legacy']);

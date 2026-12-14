@@ -108,10 +108,15 @@ function tiktok_daily_find(int $accountId,string $day): array
 
 function tiktok_daily_plans(int $accountId,string $day): array
 {
-    return rec_all("SELECT p.id,p.title,p.status,p.ver,p.period,p.start_date,p.account_id IS NULL AS shared
-        FROM op_plans p WHERE (p.account_id=:account OR (p.account_id IS NULL AND EXISTS (
+    $selectedPeriod="CASE p.period WHEN 'week' THEN :week WHEN 'month' THEN :month END";
+    return rec_all("SELECT p.id,p.title,p.status,p.ver,p.period,$selectedPeriod AS start_date,p.account_id IS NULL AS shared
+        FROM op_plans p LEFT JOIN op_accounts owner ON owner.id=p.account_id
+        WHERE COALESCE(p.channel_id,owner.channel_id)=(SELECT a.channel_id FROM op_accounts a
+            JOIN op_channels c ON c.id=a.channel_id WHERE a.id=:account AND a.kind='shop' AND c.code='tiktok')
+        AND (p.account_id=:account OR (p.account_id IS NULL AND EXISTS (
             SELECT 1 FROM op_tiktok_shared_plan_stores s WHERE s.plan_id=p.id AND s.account_id=:account
-        ))) AND ((p.period='week' AND p.start_date=:week) OR (p.period='month' AND p.start_date=:month))
+        ))) AND p.start_date<=($selectedPeriod)
+        AND (p.start_date=($selectedPeriod) OR p.status='open' OR p.closed_on>=($selectedPeriod))
         ORDER BY CASE p.period WHEN 'week' THEN 0 ELSE 1 END,p.id",
         ['account'=>$accountId,'week'=>rec_plan_start('week',$day),'month'=>rec_plan_start('month',$day)]);
 }
@@ -120,10 +125,11 @@ function tiktok_daily_history(int $accountId,int $limit=30,int $offset=0,bool $c
 {
     tiktok_daily_init();
     $condition = $commentsOnly ? ' AND commission_comments IS NOT NULL' : '';
-    return rec_all("SELECT d.*,CASE WHEN d.has_refunds IS NOT NULL THEN COALESCE((
+    $rows=rec_all("SELECT d.*,CASE WHEN d.has_refunds IS NOT NULL THEN COALESCE((
         SELECT SUM(r.amount_cents) FROM op_tiktok_daily_refunds r WHERE r.account_id=d.account_id AND r.day=d.day
         ),0) END refund_total_cents FROM op_tiktok_daily_records d WHERE d.account_id=?$condition
         ORDER BY day DESC LIMIT ? OFFSET ?",[$accountId,$limit,$offset]);
+    return $commentsOnly?$rows:tiktok_video_effective_daily_rows($rows,$accountId);
 }
 
 function tiktok_daily_refund_rows(int $accountId,string $day): array
@@ -137,8 +143,9 @@ function tiktok_daily_metric_list(int $accountId,string $metric,int $limit=25): 
 {
     tiktok_daily_init();
     tiktok_daily_check_metric($metric);
-    return rec_all("SELECT day,$metric AS value FROM op_tiktok_daily_records
+    $rows=rec_all("SELECT day,$metric AS value FROM op_tiktok_daily_records
         WHERE account_id=? AND $metric IS NOT NULL ORDER BY day DESC LIMIT ?",[$accountId,$limit]);
+    return $metric==='recovered_videos'?tiktok_video_effective_daily_rows($rows,$accountId,'value'):$rows;
 }
 
 function tiktok_daily_check_metric(string $metric): void
@@ -159,7 +166,7 @@ function tiktok_daily_base_sql(string $metric): ?string
             UNION ALL SELECT o.day,o.partnered FROM op_outreach o WHERE o.account_id=:account AND NOT EXISTS (
               SELECT 1 FROM op_creator_connections c WHERE c.account_id=o.account_id AND c.day=o.day)',
         'recovered_videos'=>'SELECT day,videos value FROM op_outreach WHERE account_id=:account
-            UNION ALL SELECT recovered_day,videos FROM op_creator_collaborations
+            UNION ALL SELECT recovered_day,videos FROM op_creator_publications
             WHERE account_id=:account AND recovered_day IS NOT NULL
             UNION ALL SELECT published_day,units FROM op_tiktok_video_publications
             WHERE account_id=:account AND deleted=0',
@@ -250,12 +257,12 @@ function tiktok_daily_complete_plans(PDO $db,array $scope,string $day,array $sel
 {
     if (!$selected) return;
     $plans = array_column(tiktok_daily_plans($scope['account'],$day),null,'id');
-    $update = $db->prepare("UPDATE op_plans SET status='done',ver=ver+1 WHERE id=?");
+    $update = $db->prepare("UPDATE op_plans SET status='done',closed_on=?,ver=ver+1 WHERE id=?");
     foreach ($selected as $token) {
         if (!is_string($token) || !preg_match('/^([1-9][0-9]*):([1-9][0-9]*)$/D',$token,$matches)) throw tiktok_daily_stale();
         $plan = $plans[$matches[1]]??null;
         if (!$plan || $plan['status']!=='open' || (string)$plan['ver']!==$matches[2]) throw tiktok_daily_stale();
-        $update->execute([$plan['id']]);
+        $update->execute([$day,$plan['id']]);
         unset($plans[$plan['id']]);
     }
 }
@@ -275,6 +282,8 @@ function tiktok_daily_post(): void
     $refunds = [];
     $accountId = $scope['account'];
     if ($action==='save') {
+        require_once __DIR__.'/reimbursements.php';
+        reimbursement_init();
         foreach (tiktok_daily_metrics() as $key=>$label) {
             $type = in_array($key,['ad_topup_cents','sales_amount_cents'],true) ? 'money' : 'count';
             $values[$key] = rec_parse_field(['label'=>$label,'type'=>$type,'required'=>true],$_POST[$key]??'');
@@ -298,6 +307,7 @@ function tiktok_daily_post(): void
             $db->prepare('DELETE FROM op_tiktok_daily_records WHERE account_id=? AND day=?')->execute([$accountId,$day]);
         } else {
             if ($values['has_refunds']) $refunds=tiktok_daily_refunds_input($accountId);
+            creator_save_contacts($scope,$day,$values['connected_creators'],true);
             $columns = implode(',',array_keys($values));
             $placeholders = implode(',',array_fill(0,count($values)+3,'?'));
             $assignments = implode(',',array_map(static fn(string $key)=>"$key=excluded.$key",array_keys($values)));

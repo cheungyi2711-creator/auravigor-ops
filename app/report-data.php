@@ -144,6 +144,7 @@ function report_tiktok_daily(string $from, string $until, string $scope, array $
         r.connected_creators,r.commission_orders,r.commission_comments,r.ad_topup_cents,a.id account_id FROM op_tiktok_daily_records r
         JOIN op_accounts a ON a.id=r.account_id WHERE $scope AND r.day>=? AND r.day<? ORDER BY r.day,a.name,a.id",
         [...$params,$from,$until]);
+    $rows=tiktok_video_effective_daily_rows($rows);
     $daily = [];
     foreach ($rows as &$row) {
         $daily[$row['account_id']][$row['day']] = $row;
@@ -163,14 +164,23 @@ function report_tiktok_daily(string $from, string $until, string $scope, array $
         $rows,[1=>'date',2=>'int',3=>'usd',5=>'int',6=>'int',7=>'int',8=>'int',9=>'int',10=>'usd'],
         tx('已填写的数据用于当天汇总。有对应店铺明细的空项沿用明细。自营发布视频留空表示未记录。',
             'Daily totals use the values entered here. Blank fields use store details where available. A blank in-house video count means no count was recorded.'));
-    $weekly=rec_all("SELECT a.name,r.week_start,date(r.week_start,'+6 days'),r.recovered_videos,r.owned_videos_published
+    $weekly=rec_all("SELECT a.name AS account,r.week_start,date(r.week_start,'+6 days') AS week_end,
+        r.recovered_videos,r.owned_videos_published,a.id AS account_id,date(r.week_start,'+7 days') AS until_day
         FROM op_tiktok_weekly_video_totals r JOIN op_accounts a ON a.id=r.account_id
         WHERE $scope AND r.week_start>=? AND date(r.week_start,'+7 days')<=? ORDER BY r.week_start,a.id",[...$params,$from,$until]);
     if ($weekly) {
+        foreach ($weekly as &$row) {
+            $bounds=[$row['week_start'],$row['until_day']];
+            foreach (['recovered_videos','owned_videos_published'] as $metric) {
+                $row[$metric] = tiktok_video_period_total((int)$row['account_id'],$metric,$bounds);
+            }
+            unset($row['account_id'],$row['until_day']);
+        }
+        unset($row);
         $sections[]=report_section(tx('视频发布周合计','Weekly video publishing totals'),
             [tx('店铺','Store'),tx('周一','Monday'),tx('周日','Sunday'),tx('达人发布视频','Creator videos published'),tx('自营视频发布','In-house videos published')],
             $weekly,[1=>'date',2=>'date',3=>'int',4=>'int'],
-            tx('已按周补录的项目采用整周合计。','Recorded weekly totals apply to their full week.'));
+            tx('已补录的周合计优先，其余数量按日报和视频明细汇总。','Saved weekly counts take precedence. Other counts come from daily records and video details.'));
     }
     return $daily;
 }
@@ -437,9 +447,11 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
     }
 
     $collaborationScope = "FROM op_creator_collaborations r JOIN op_accounts a ON a.id=r.account_id
-        JOIN op_creators c ON c.id=r.creator_id AND c.account_id=r.account_id LEFT JOIN op_products p ON p.id=r.product_id
+        LEFT JOIN op_creators c ON c.id=r.creator_id AND c.account_id=r.account_id
         WHERE $scope";
-    $collaborations = rec_all("SELECT a.name account,r.created_day,c.name creator,p.name product,r.fee_cents,r.fee_currency,r.shipped
+    $sampleNames=creator_sample_product_names_sql('r');
+    $collaborations = rec_all("SELECT a.name account,r.created_day,COALESCE(r.contact_handle,c.name) creator,$sampleNames AS product,r.fee_cents,r.fee_currency,r.shipped,
+        r.deal_no,r.agreed_videos
         $collaborationScope AND r.created_day>=? AND r.created_day<? ORDER BY r.created_day,a.name,r.id",$periodParams);
     $creatorFees = ['USD'=>0,'CNY'=>0];
     foreach ($collaborations as $row) $creatorFees[$row['fee_currency']] += (int)$row['fee_cents'];
@@ -448,6 +460,12 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
     $feeHeaders = ['USD'=>tx('合作费用（USD）','Fee (USD)'),'CNY'=>tx('合作费用（RMB）','Fee (RMB)')];
     $headers = [$accountHeader,tx('合作登记日期','Collaboration date'),tx('达人','Creator'),tx('寄样商品','Sample product')];
     $formats = [1=>'date'];
+    if ($code==='tiktok') {
+        $summary[]=[tx('本期追加合作','Repeat collaborations'),count(array_filter($collaborations,static fn($row)=>$row['deal_no']>1)),tx('次','deals')];
+        $headers[]=tx('第几次合作','Deal no.');
+        $headers[]=tx('约定视频数','Agreed videos');
+        $formats+=[4=>'int',5=>'int'];
+    }
     foreach ($creatorFees as $currency=>$_) {
         $formats[count($headers)] = strtolower($feeUnits[$currency]);
         $headers[] = $feeHeaders[$currency];
@@ -456,6 +474,7 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
     $collaborationRows = [];
     foreach ($collaborations as $row) {
         $values = [$row['account'],$row['created_day'],$row['creator'],$row['product']];
+        if ($code==='tiktok') array_push($values,$row['deal_no'],$row['agreed_videos']);
         foreach ($creatorFees as $currency=>$_) {
             $values[] = $row['fee_currency']===$currency && $row['fee_cents']!==null ? $row['fee_cents']/100 : null;
         }
@@ -464,8 +483,9 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
     }
     $sections[] = report_section(tx('达人合作明细','Creator collaborations'),$headers,$collaborationRows,$formats);
 
-    $recoveries = rec_all("SELECT a.name account,r.recovered_day,r.created_day,c.name creator,p.name product,r.videos,a.id account_id
-        $collaborationScope AND r.recovered_day>=? AND r.recovered_day<?
+    $publicationScope=str_replace('op_creator_collaborations','op_creator_publications',$collaborationScope);
+    $recoveries = rec_all("SELECT a.name account,r.recovered_day,r.created_day,COALESCE(r.contact_handle,c.name) creator,$sampleNames AS product,r.videos,a.id account_id
+        $publicationScope AND r.recovered_day>=? AND r.recovered_day<?
         UNION ALL
         SELECT a.name,r.day,NULL,NULL,NULL,SUM(r.videos),a.id FROM op_outreach r JOIN op_accounts a ON a.id=r.account_id
         WHERE $scope AND r.day>=? AND r.day<? AND r.videos>0 GROUP BY a.id,a.name,r.day".
@@ -485,9 +505,9 @@ function report_creators(string $code, string $period, DateTimeImmutable $start,
         if (count($creatorFees)>1) $label .= tx('（'.$unit.'）',' ('.$unit.')');
         $summary[] = [$label,$cents/100,$unit];
     }
-    $publicationRows=array_map(static fn(array $row): array => [$row['creator'],$row['recovered_day'],$row['product'],$row['videos']],$recoveries);
+    $publicationRows=array_map(static fn(array $row): array => [$row['creator'],substr($row['recovered_day'],0,10),$row['product'],$row['videos']],$recoveries);
     $sections[] = report_section(tx('达人发布视频明细','Creator video publishing details'),
-        [tx('达人','Creator'),tx('发布时间','Publication time'),tx('寄样商品','Sample product'),tx('发布数量','Videos published')],$publicationRows,[3=>'int'],
+        [tx('达人','Creator'),tx('发布日期','Publication date'),tx('寄样商品','Sample product'),tx('发布数量','Videos published')],$publicationRows,[1=>'date',3=>'int'],
         $legacy ? tx('历史达人日报的视频发布数量按日汇总列出。','Earlier outreach counts are listed as daily totals.') : '');
 }
 
@@ -534,14 +554,24 @@ function report_plans(string $from, string $until, int $channelId, int $accountI
         'unassigned'=>tx('未分配计划','Unassigned plans'),
     ];
     $ownershipCounts = array_fill_keys(array_keys($ownershipLabels), 0);
+    $lastReportDay = (new DateTimeImmutable($until))->modify('-1 day')->format('Y-m-d');
     foreach (['week','month'] as $type) {
         $weekly = $type === 'week';
-        $end = $weekly ? '+4 days' : '+1 month';
-        $finish = $weekly ? "date(r.start_date,'$end')" : "date(r.start_date,'$end','-1 day')";
-        $plans = rec_all("SELECT COALESCE(a.name,?) account,r.start_date,$finish end_date,r.title,r.status,r.reason,r.completed_note$ownershipFields
-            $join WHERE $scope AND r.period=? AND r.start_date<? AND $finish>=? ORDER BY r.start_date,a.name,r.id",
-            [tx('板块共享 / 未分配','Channel-level / unassigned'),...$params,$type,$until,$from]);
-        foreach ($plans as &$row) {
+        $firstReportPeriod = rec_plan_start($type,$from);
+        $lastReportPeriod = rec_plan_start($type,$lastReportDay);
+        $candidates = rec_all("SELECT COALESCE(a.name,?) account,r.start_date,NULL end_date,r.title,r.status,r.reason,r.completed_note,
+            r.period,r.closed_on$ownershipFields
+            $join WHERE $scope AND r.period=? AND r.start_date<?
+            AND (r.start_date>=? OR r.status='open' OR r.closed_on>=?) ORDER BY r.start_date,a.name,r.id",
+            [tx('板块共享 / 未分配','Channel-level / unassigned'),...$params,$type,$until,$firstReportPeriod,$firstReportPeriod]);
+        $plans=[];
+        foreach ($candidates as $row) {
+            $start=min(rec_plan_last_period($row),$lastReportPeriod);
+            $end=rec_plan_end($type,$start);
+            if ($end<$from) continue;
+            $row['start_date']=$start;
+            $row['end_date']=$end;
+            unset($row['period'],$row['closed_on']);
             $status = isset($statuses[$row['status']]) ? $row['status'] : 'open';
             $counts[$status]++;
             $row['status'] = $statuses[$status];
@@ -551,8 +581,8 @@ function report_plans(string $from, string $until, int $channelId, int $accountI
                 $row['account'] = $owner === 'single' ? $row['account'].' · '.tx('单店计划','Single-store plan') : $ownershipLabels[$owner];
                 unset($row['account_id'],$row['is_shared']);
             }
+            $plans[]=$row;
         }
-        unset($row);
         $sections[] = report_section($weekly ? tx('周计划明细','Weekly plans') : tx('月计划明细','Monthly plans'),
             [$tiktok ? tx('计划归属','Plan ownership') : tx('店铺 / 账号','Store / account'),tx('计划开始','Plan starts'),tx('计划结束','Plan ends'),tx('计划内容','Plan details'),
                 tx('状态','Status'),tx('不可完成原因','Reason if unable to complete'),tx('完成备注','Completion notes')],$plans,[1=>'date',2=>'date'],
@@ -562,7 +592,7 @@ function report_plans(string $from, string $until, int $channelId, int $accountI
     $summary[] = [tx('总计划数量','Total plans'),array_sum($counts),$unit];
     if ($tiktok) {
         foreach ($ownershipLabels as $owner=>$label) {
-            if ($owner!=='unassigned' || $ownershipCounts[$owner]>0) $summary[] = [$label,$ownershipCounts[$owner],$unit];
+            if ($owner==='shared' || $ownershipCounts[$owner]>0) $summary[] = [$label,$ownershipCounts[$owner],$unit];
         }
     }
     foreach ($statuses as $status => $label) {
