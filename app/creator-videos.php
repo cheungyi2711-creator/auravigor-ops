@@ -104,6 +104,18 @@ function media_requires_product(string $page): bool
     return in_array($page,['owned-assets','ai-assets','briefs','script-files'],true);
 }
 
+function media_product_options(string $page): array
+{
+    if ($page!=='briefs') return rec_rel_options('product');
+
+    // Briefs are shared. Keep one stable product ID per name for the existing file references.
+    $rows=rec_all("SELECT id,trim(name) AS label FROM op_products
+        WHERE id IN (SELECT MIN(id) FROM op_products WHERE trim(name)<>''
+            GROUP BY trim(name) COLLATE NOCASE)
+        ORDER BY label COLLATE NOCASE");
+    return array_column($rows,'label','id');
+}
+
 function media_compact_actions(string $page): bool
 {
     return in_array($page,['creator-videos','reference-videos'],true);
@@ -364,7 +376,7 @@ function media_upload_form(string $page,array $scope): void
     };
     $requireProduct=media_requires_product($page);
     $product=$scope['product'];
-    $products=$requireProduct && $product===null ? rec_rel_options('product') : [];
+    $products=$requireProduct && $product===null ? media_product_options($page) : [];
     $actionQuery=$scope['query']+(media_compact_actions($page)?['mode'=>'new']:[]);
     ?>
     <section class="record-panel">
