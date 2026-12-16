@@ -432,6 +432,7 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
     $names=[];
     foreach ($creators as $person) $names[(int)$person['id']]=$person['name'].($person['handle']!==''?' · '.$person['handle']:'');
     $products=creator_products($scope,$account);
+    $isTiktok=$account['channel_code']==='tiktok';
     $paid=$_POST['paid']??(isset($row['fee_cents'])?'yes':'no');
     $fee=creator_saved_value('fee_cents',[],isset($row['fee_cents'])?number_format($row['fee_cents']/100,2,'.',''):'');
     $currency=creator_saved_value('fee_currency',$row,'USD');
@@ -462,7 +463,8 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
           <div class="field-grid">
             <?php creator_control('created_day',tx('合作登记日期','Collaboration date'),'date',creator_saved_value('created_day',$row,date('Y-m-d'))); ?>
             <?php creator_control('creator_id',tx('达人','Creator'),'account',creator_saved_value('creator_id',$row),true,$names); ?>
-            <?php creator_control('paid',tx('是否付费','Payment'),'enum',$paid,true,creator_payment_choices()); ?>
+            <?php creator_control('paid',tx('是否付费','Payment'),'enum',$paid,true,
+                $isTiktok?['no'=>tx('免费','Free'),'yes'=>tx('付费','Paid')]:creator_payment_choices()); ?>
             <div class="field" data-visible-when="paid=yes" <?=$paid==='yes'?'':'hidden'?>>
               <label for="f-fee_currency"><?=tx('付费币种','Payment currency')?></label>
               <select name="fee_currency" id="f-fee_currency" data-required-when-visible <?=$paid==='yes'?'required':''?>>
@@ -474,6 +476,7 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
               <input type="number" min="0.01" max="9999999.99" step="0.01" inputmode="decimal"
                 name="fee_cents" id="f-fee_cents" value="<?=h(is_scalar($fee)?$fee:'')?>" data-required-when-visible <?=$paid==='yes'?'required':''?>>
             </div>
+            <?php if ($isTiktok) creator_payout_fields($paid==='yes',isset($_POST['record_action'])?$_POST:$row); ?>
             <fieldset class="field-wide record-table-wrap" style="margin:0;min-inline-size:0">
               <legend><?=h(tx('寄样产品（可多选）','Sample products (select any)'))?></legend>
               <input type="hidden" name="product_ids_present" value="1">

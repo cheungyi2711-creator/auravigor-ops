@@ -209,17 +209,15 @@ tbody tr:hover { background: #fbfdff; }
 .contact-grid { display: grid; grid-template-columns: minmax(0,1.4fr) repeat(3,minmax(0,1fr)); gap: 12px; }
 .contact-grid .field { min-width: 0; }
 .contact-card > small { display: block; margin-top: 6px; }
-@container (min-width: 920px) {
-    .contact-grid:has(.field:last-child:not([hidden])) { grid-template-columns: minmax(0,1.5fr) repeat(5,minmax(0,1fr)); }
+@container (max-width: 680px) {
+    .contact-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
-@container (max-width: 919px) {
-    .contact-grid:has(.field:last-child:not([hidden])) { grid-template-columns: repeat(3,minmax(0,1fr)); }
-}
-@container (max-width: 610px) {
-    .contact-grid, .contact-grid:has(.field:last-child:not([hidden])) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+@container (max-width: 350px) {
+    .contact-grid { grid-template-columns: minmax(0,1fr); }
 }
 .contact-samples { border: 0; margin: 14px 0 0; padding: 0; font-size: 13px; min-inline-size: 0; }
 .contact-samples legend { padding: 0; font-weight: 640; }
+.record-form > .field-grid:has([name="creator_paid"]) + .form-actions { margin-top: 17px; }
 .contact-samples small { margin-left: 4px; font-size: 12px; color: var(--subtle); font-weight: 400; }
 .contact-samples div { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
 .contact-samples label { display: flex; align-items: center; gap: 6px; cursor: pointer; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line); background: #fff; overflow-wrap: anywhere; }

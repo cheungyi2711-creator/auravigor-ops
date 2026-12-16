@@ -93,9 +93,15 @@ function reimbursement_scope(): array
     return $filters;
 }
 
+// Preserve pre-upgrade claims, but exclude unpaid collaborations from both
+// the ledger and all status changes until the creator's payment is confirmed.
+const REIMBURSEMENT_ELIGIBLE = '(source_collaboration_id IS NULL OR reimbursed_day IS NOT NULL
+    OR EXISTS (SELECT 1 FROM op_creator_collaborations w
+        WHERE w.id=op_reimbursements.source_collaboration_id AND w.payment_method IS NOT NULL))';
+
 function reimbursement_where(array $filters,string $prefix=' WHERE '): array
 {
-    $conditions=[];
+    $conditions=[REIMBURSEMENT_ELIGIBLE];
     $params=[];
     if (isset($filters['channel'])) {
         if ((int)$filters['channel']===0) {
@@ -130,7 +136,7 @@ function reimbursement_is_linked(array $row): bool
 function reimbursement_find(int $id): array
 {
     reimbursement_init();
-    return rec_one(reimbursement_records_sql().' WHERE id=?',[$id]);
+    return rec_one(reimbursement_records_sql().' WHERE id=? AND '.REIMBURSEMENT_ELIGIBLE,[$id]);
 }
 
 function reimbursement_list(array $filters,int $limit,int $offset): array
@@ -180,20 +186,21 @@ function reimbursement_remove_creator(int $collaborationId): void
     db()->prepare('DELETE FROM op_reimbursements WHERE id=?')->execute([$entry['id']]);
 }
 
-function reimbursement_sync_creator(int $collaborationId,bool $newFee,?int $previousCreatorId=null): void
+function reimbursement_sync_creator(int $collaborationId,array $old): void
 {
     $entry=reimbursement_creator_entry($collaborationId);
-    if (!$entry && !$newFee) return;
-    $record=rec_one("SELECT w.account_id,w.creator_id,w.contact_handle,w.created_day,w.fee_cents,w.fee_currency,a.channel_id,
+    $record=rec_one("SELECT w.account_id,w.creator_id,w.contact_handle,w.created_day,w.fee_cents,w.fee_currency,w.payment_method,a.channel_id,
         COALESCE(w.contact_handle || ' · 第' || w.deal_no || '次合作',NULLIF(c.handle,''),c.name) creator
         FROM op_creator_collaborations w LEFT JOIN op_creators c ON c.id=w.creator_id AND c.account_id=w.account_id
         JOIN op_accounts a ON a.id=w.account_id JOIN op_channels ch ON ch.id=a.channel_id
         WHERE w.id=? AND ch.code='tiktok' AND a.kind='shop'",[$collaborationId]);
     if (!$record) throw new LogicException('Missing TikTok creator collaboration for reimbursement');
-    if ($record['fee_cents']===null) {
+    $methodChanged=($old['payment_method']??null)!==$record['payment_method'];
+    if ($record['fee_cents']===null || ($record['payment_method']===null && $methodChanged)) {
         reimbursement_remove_creator($collaborationId);
         return;
     }
+    if ($record['payment_method']===null && !isset($entry['reimbursed_day'])) return;
     $day=$record['created_day'];
     $amount=(int)$record['fee_cents'];
     $currency=$record['fee_currency'];
@@ -208,11 +215,11 @@ function reimbursement_sync_creator(int $collaborationId,bool $newFee,?int $prev
     }
     $feeChanged=$entry['day']!==$day || (int)$entry['amount_cents']!==$amount || $entry['currency']!==$currency;
     $creatorChanged=$record['contact_handle']!==null ? $entry['title']!==$title
-        : ($previousCreatorId!==null && $previousCreatorId!==(int)$record['creator_id']);
+        : (isset($old['creator_id']) && (int)$old['creator_id']!==(int)$record['creator_id']);
     if ($entry['reimbursed_day']!==null && ($feeChanged || $creatorChanged)) {
         throw new DomainException(tx('这笔达人费用已报销。更正金额、币种、日期或达人前，请在报销表转回待报销。','This creator fee was reimbursed. Move it to pending before correcting the amount, currency, date, or creator.'));
     }
-    if ($feeChanged || $entry['title']!==$title) {
+    if ($feeChanged || $entry['title']!==$title || $methodChanged) {
         db()->prepare('UPDATE op_reimbursements SET day=?,title=?,amount_cents=?,currency=?,ver=? WHERE id=?')
             ->execute([$day,$title,$amount,$currency,random_int(1,PHP_INT_MAX),$entry['id']]);
     }

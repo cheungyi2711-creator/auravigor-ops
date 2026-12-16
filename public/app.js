@@ -82,6 +82,24 @@ if (reimbursementBatch) {
     updateSelection();
 }
 
+function updateCreatorPayment(hasFee, paid, method) {
+    paid.closest('label').hidden = paid.disabled = !hasFee;
+    paid.required = hasFee;
+    if (!hasFee) paid.value = 'no';
+    const confirmed = hasFee && paid.value === 'yes';
+    method.closest('label').hidden = method.disabled = !confirmed;
+    method.required = confirmed;
+    if (!confirmed) method.value = '';
+}
+
+for (const paid of document.querySelectorAll('select[name="creator_paid"]')) {
+    const form = paid.form;
+    const update = () => updateCreatorPayment(form.elements.namedItem('paid').value === 'yes',
+        paid, form.elements.namedItem('payment_method'));
+    form.addEventListener('change', update);
+    update();
+}
+
 for (const box of document.querySelectorAll('[data-contact-count]')) {
     const form = box.closest('form');
     const count = form.elements.namedItem(box.dataset.contactCount);
@@ -96,6 +114,7 @@ for (const box of document.querySelectorAll('[data-contact-count]')) {
     let historical = history && Number(count.value) === Number(box.dataset.historical);
     const updateRow = row => {
         const paid = field(row, 'paid').value;
+        updateCreatorPayment(paid === 'yes', field(row, 'creator_paid'), field(row, 'payment_method'));
         row.querySelector('[data-contact-fee-note]').hidden = paid !== 'yes';
         for (const key of ['fee_currency', 'fee_cents']) {
             const input = field(row, key);

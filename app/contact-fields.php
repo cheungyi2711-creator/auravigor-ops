@@ -30,6 +30,38 @@ function creator_contact_fields(string $countName,array $rows,array $products,in
     <?php
 }
 
+function creator_payout_hint(): string
+{
+    return tx('确认已付款并选择付款方式后，合作总额才会计入待报销。',
+        'The full fee enters pending reimbursements once you confirm payment and select a method.');
+}
+
+function creator_payout_fields(bool $hasFee,array $row,string $prefix=''): void
+{
+    $name=static fn($key)=>$prefix===''?$key:$prefix.'['.$key.']';
+    $method=$row['payment_method']??'';
+    $paid=$hasFee && ($row['creator_paid']??($method!==''?'yes':'no'))==='yes';
+    ?>
+    <label class="field" <?=$hasFee?'':'hidden'?>><span><?=tx('是否已给达人付款','Has the creator been paid?')?></span>
+      <select name="<?=h($name('creator_paid'))?>" <?=$hasFee?'required':'disabled'?>>
+        <option value="no" <?=$paid?'':'selected'?>><?=tx('否','No')?></option>
+        <option value="yes" <?=$paid?'selected':''?>><?=tx('是','Yes')?></option>
+      </select>
+    </label>
+    <label class="field" <?=$paid?'':'hidden'?>><span><?=tx('付款方式','Payment method')?></span>
+      <select name="<?=h($name('payment_method'))?>" <?=$paid?'required':'disabled'?>>
+        <option value=""><?=tx('请选择付款方式','Choose a payment method')?></option>
+        <?php foreach (creator_payout_methods() as $key=>$label): ?>
+          <option value="<?=$key?>" <?=$paid && $method===$key?'selected':''?>><?=h($label)?></option>
+        <?php endforeach; ?>
+      </select>
+    </label>
+    <?php if ($prefix===''): ?>
+      <small class="muted field-wide" data-visible-when="paid=yes" <?=$hasFee?'':'hidden'?>><?=h(creator_payout_hint())?></small>
+    <?php endif; ?>
+    <?php
+}
+
 function creator_contact_card(int $index,array $row,array $products): void
 {
     $prefix='contacts['.$index.']';
@@ -76,10 +108,9 @@ function creator_contact_card(int $index,array $row,array $products): void
           <input type="number" name="<?=$prefix?>[fee_cents]" value="<?=h($value('fee_cents'))?>"
                  min="0.01" max="9999999.99" step="0.01" inputmode="decimal" <?=$paid==='yes'?'required':'disabled'?>>
         </label>
+        <?php creator_payout_fields($paid==='yes',$row,$prefix); ?>
       </div>
-      <small class="muted" data-contact-fee-note <?=$paid==='yes'?'':'hidden'?>><?=tx(
-        '填写这位达人的合作总额，整笔生成一条待报销。','Enter the total fee for this creator. It creates one pending reimbursement.'
-      )?></small>
+      <small class="muted" data-contact-fee-note <?=$paid==='yes'?'':'hidden'?>><?=h(creator_payout_hint())?></small>
       <fieldset class="contact-samples" <?=$paid===''?'disabled hidden':''?>>
         <legend><?=tx('寄样产品','Sample products')?> <small><?=tx('至少选一款，可多选','Choose one or more')?></small></legend>
         <div>
@@ -189,7 +220,10 @@ function creator_deal_list(array $scope,int $root=0): void
                 <td><?=h($item['created_day'])?><small><?=h(tx('第 '.$item['deal_no'].' 次合作','Deal #'.$item['deal_no']))?></small>
                   <?php if ($item['registered_at']): ?><small><?=tx('登记 ','Logged ')?><?=h(substr($item['registered_at'],0,16))?></small><?php endif; ?></td>
                 <td><?=h($item['product_name']??'—')?><small><?=h($item['product_id']?creator_shipment_choices()[$item['shipped']?'yes':'no']:'')?></small></td>
-                <td><?=h($fee)?></td>
+                <td><?=h($fee)?><?php if ($item['fee_cents']!==null): ?>
+                  <small><?=h($item['payment_method']===null?tx('未付款','Unpaid'):
+                      tx('已付款','Paid').' · '.creator_payout_methods()[$item['payment_method']])?></small>
+                <?php endif; ?></td>
                 <td><?=h($item['published'].' / '.($item['agreed_videos']??'—'))?></td>
                 <td><span class="record-chip <?=$done?'done':'deal-pending'?>"><?=h($status)?></span></td>
                 <td><?php if (!$item['posts']) echo '—'; foreach ($item['posts'] as $post): ?><div><?=h($post['day'].' × '.$post['videos'])?></div><?php endforeach; ?></td>
@@ -223,7 +257,7 @@ function creator_deal_form(array $scope,array $row,bool $repeat): void
     ?>
     <section class="record-panel">
       <h2><?=h(($repeat?tx('追加合作','Add collaboration'):tx('编辑合作','Edit collaboration')).' · '.$row['creator_name'])?></h2>
-      <?php if ($repeat): ?><p class="record-hint"><?=tx('追加合作不增加建联人数。每次付费独立生成一笔待报销。','Repeat deals do not count as new contacts. Each paid deal creates a separate pending reimbursement.')?></p><?php endif; ?>
+      <?php if ($repeat): ?><p class="record-hint"><?=tx('追加合作不增加建联人数，每次合作单独记录付款。','Repeat deals do not count as new contacts. Record payment separately for each deal.')?></p><?php endif; ?>
       <?php if ($first): ?><p class="record-hint"><?=rec_link('outreach',tx('修改建联日期或用户名','Edit contact date or username'),$scope+['mode'=>'new','type'=>'daily','day'=>$day])?></p><?php endif; ?>
       <form class="record-form" method="post">
         <?php creator_action_fields($repeat?'repeat-add':'deal-edit',$row); ?>
@@ -241,6 +275,7 @@ function creator_deal_form(array $scope,array $row,bool $repeat): void
           <div class="field" data-visible-when="paid=yes" <?=$paid==='yes'?'':'hidden'?>>
             <?php creator_control('fee_cents',tx('本次合作总额','Total fee for this deal'),'amount',$fee); ?>
           </div>
+          <?php creator_payout_fields($paid==='yes',$posted?$_POST:($repeat?[]:$row)); ?>
           <fieldset class="contact-samples field-wide">
             <legend><?=tx('寄样产品（可多选）','Sample products (select one or more)')?></legend>
             <div><?php foreach ($products as $id=>$name): ?>

@@ -44,6 +44,7 @@ function creator_contact_rows(int $shop,string $day,bool $posted): array
         $rows[]=[
             'id'=>$deal['id'],'ver'=>$deal['ver'],'origin'=>$deal['origin'],'handle'=>$deal['contact_handle'],
             'agreed_videos'=>$deal['agreed_videos'],'paid'=>$deal['fee_cents']===null?'no':'yes',
+            'creator_paid'=>$deal['payment_method']===null?'no':'yes','payment_method'=>$deal['payment_method'],
             'fee_currency'=>$deal['fee_currency'],'fee_cents'=>$deal['fee_cents']===null?'':number_format($deal['fee_cents']/100,2,'.',''),
             'product_ids'=>creator_sample_product_ids($deal),
         ];
@@ -60,7 +61,7 @@ function creator_contact_handle(mixed $input): string
     return '@'.$match[1];
 }
 
-function creator_deal_input(array $row,array $allowed): array
+function creator_deal_input(array $row,array $allowed,array $old=[]): array
 {
     $parse=static fn($key,$type,$label,$choices=[])=>rec_parse_field(
         ['type'=>$type,'label'=>$label,'choices'=>$choices,'required'=>true],$row[$key]??'');
@@ -74,9 +75,10 @@ function creator_deal_input(array $row,array $allowed): array
         $currency=$parse('fee_currency','enum',tx('付费币种','Currency'),creator_fee_currencies());
         $fee=$parse('fee_cents','amount',tx('付费金额','Payment amount'));
     }
+    $method=creator_payout_input($row,$fee,$old);
     $products=creator_checked_products($row['product_ids']??[],$allowed);
     if (!$products) throw new DomainException(tx('请至少选择一款寄样产品。','Select at least one sample product.'));
-    return compact('handle','origin','agreed','currency','fee','products');
+    return compact('handle','origin','agreed','currency','fee','method','products');
 }
 
 function creator_has_repeats(int $id): bool
@@ -93,12 +95,12 @@ function creator_repeat_conflict(): DomainException
 function creator_write_deal(int $shop,string $day,array $data,array $old=[],?int $original=null,?string $key=null): void
 {
     $db=db();
-    $values=[$day,$data['handle'],$data['origin'],$data['agreed'],$data['fee'],$data['currency'],$data['products'][0]];
+    $values=[$day,$data['handle'],$data['origin'],$data['agreed'],$data['fee'],$data['currency'],$data['method'],$data['products'][0]];
     if (!$old) {
         $no=$original ? 1+max(1,(int)rec_scalar('SELECT MAX(deal_no) FROM op_creator_collaborations WHERE original_id=?',[$original])) : 1;
         $insert=$db->prepare('INSERT INTO op_creator_collaborations
-            (created_day,contact_handle,origin,agreed_videos,fee_cents,fee_currency,product_id,account_id,original_id,deal_no,registered_at,request_key)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,request_key) DO NOTHING');
+            (created_day,contact_handle,origin,agreed_videos,fee_cents,fee_currency,payment_method,product_id,account_id,original_id,deal_no,registered_at,request_key)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,request_key) DO NOTHING');
         $insert->execute([...$values,$shop,$original,$no,date('Y-m-d H:i:s'),$key??bin2hex(random_bytes(16))]);
         if (!$insert->rowCount()) return;
         $id=(int)$db->lastInsertId();
@@ -110,10 +112,10 @@ function creator_write_deal(int $shop,string $day,array $data,array $old=[],?int
             throw new DomainException(tx('合作日期不能晚于已登记的发布或追加合作日期。','The date must not follow a publication or repeat collaboration.'));
         }
         $db->prepare('UPDATE op_creator_collaborations SET created_day=?,contact_handle=?,origin=?,agreed_videos=?,
-            fee_cents=?,fee_currency=?,product_id=?,ver=ver+1 WHERE id=? AND account_id=?')->execute([...$values,$id,$shop]);
+            fee_cents=?,fee_currency=?,payment_method=?,product_id=?,ver=ver+1 WHERE id=? AND account_id=?')->execute([...$values,$id,$shop]);
     }
     creator_replace_sample_products($id,$data['products']);
-    reimbursement_sync_creator($id,$data['fee']!==null);
+    reimbursement_sync_creator($id,$old);
 }
 
 function creator_sync_contact_count(int $shop,string $day,int $count): void
@@ -181,7 +183,7 @@ function creator_save_contacts(array $scope,string $day,int $count,bool $fromDai
         $id=rec_unsigned($row['id']??0);
         if ($id && (!isset($old[$id]) || (int)$old[$id]['ver']!==rec_unsigned($row['ver']??0))) throw creator_stale();
         try {
-            $data=creator_deal_input($row,$products);
+            $data=creator_deal_input($row,$products,$old[$id]??[]);
             $handle=strtolower($data['handle']);
             if (isset($seen[$handle])) throw new DomainException(tx('同一位达人只能登记一次。','Duplicate creator username.'));
             $seen[$handle]=true;
@@ -271,7 +273,7 @@ function creator_deal_post(array $scope,string $action): void
         }
         $row=$_POST;
         $row['handle']=$deal['contact_handle']??$first['creator_name'];
-        $data=creator_deal_input($row,rec_rel_options('product',$scope));
+        $data=creator_deal_input($row,rec_rel_options('product',$scope),$action==='deal-edit'?$deal:[]);
         $shipped=creator_field('shipped','enum',tx('寄样状态','Sample status'),true,creator_shipment_choices())==='yes'?1:0;
         if ($action==='repeat-add') {
             $key=$_POST['request_key']??'';

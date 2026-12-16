@@ -6,12 +6,31 @@ function creator_init(): void
     static $ready=false;
     if ($ready) return;
     records_init();
+    creator_init_collaborations();
+    // A fee is an agreement. Only a recorded method confirms an actual payment.
+    $hasMethod="SELECT 1 FROM pragma_table_info('op_creator_collaborations') WHERE name='payment_method'";
+    if (!rec_scalar($hasMethod)) {
+        $db=db();
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            if (!rec_scalar($hasMethod)) {
+                $db->exec("ALTER TABLE op_creator_collaborations ADD COLUMN payment_method TEXT
+                    CHECK (payment_method IS NULL OR (fee_cents IS NOT NULL AND payment_method IN ('paypal','wechat','alipay')))");
+            }
+            $db->exec('COMMIT');
+        } catch (Throwable $error) {
+            $db->exec('ROLLBACK');
+            throw $error;
+        }
+    }
+    $ready=true;
+}
+
+function creator_init_collaborations(): void
+{
     $check="SELECT 1 FROM sqlite_master WHERE type='table' AND name='op_creator_collaborations'";
     $hasContacts="SELECT 1 FROM sqlite_master WHERE type='view' AND name='op_creator_publications'";
-    if (rec_scalar($hasContacts)) {
-        $ready=true;
-        return;
-    }
+    if (rec_scalar($hasContacts)) return;
     $db=db();
     // Rebuild the parent without cascading deletes to existing samples or reimbursements.
     $db->exec('PRAGMA foreign_keys=OFF');
@@ -21,7 +40,6 @@ function creator_init(): void
         $started=true;
         if (rec_scalar($hasContacts)) {
             $db->exec('COMMIT');
-            $ready=true;
             return;
         }
         $existing=(bool)rec_scalar($check);
@@ -111,7 +129,6 @@ CREATE VIEW op_creator_publications AS
 SQL);
         if ($db->query('PRAGMA foreign_key_check')->fetch()) throw new RuntimeException('Invalid collaboration references');
         $db->exec('COMMIT');
-        $ready=true;
     } catch (Throwable $error) {
         if ($started) $db->exec('ROLLBACK');
         throw $error;
@@ -148,6 +165,29 @@ function creator_field(string $key,string $type,string $label,bool $required=tru
 function creator_fee_currencies(): array
 {
     return ['USD'=>tx('美元（USD）','US dollars (USD)'), 'CNY'=>tx('人民币（CNY）','Chinese yuan (CNY)')];
+}
+
+function creator_payout_methods(): array
+{
+    return ['paypal'=>'PayPal','wechat'=>tx('微信支付','WeChat Pay'),'alipay'=>tx('支付宝','Alipay')];
+}
+
+function creator_payout_input(array $row,?int $fee,array $old): ?string
+{
+    if ($fee===null) return null;
+    // A form left open before the upgrade must not undo an existing payment.
+    if (!array_key_exists('creator_paid',$row) && !array_key_exists('payment_method',$row)) {
+        return $old['payment_method']??null;
+    }
+    if (($row['creator_paid']??null)==='no') return null;
+    if (($row['creator_paid']??null)!=='yes') {
+        throw new DomainException(tx('请选择是否已给达人付款。','Indicate whether the creator has been paid.'));
+    }
+    $method=$row['payment_method']??null;
+    if (!is_string($method) || !isset(creator_payout_methods()[$method])) {
+        throw new DomainException(tx('请选择付款方式。','Choose a payment method.'));
+    }
+    return $method;
 }
 
 function creator_save_redirect(string $page,array $scope,bool $deleted=false): never
@@ -376,13 +416,13 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
         if ($insert->rowCount()!==1) return;
         $id=(int)$db->lastInsertId();
         creator_replace_sample_products($id,$products);
-        if ($syncReimbursement && $fee!==null) reimbursement_sync_creator($id,true);
     } else {
-        db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,created_day=?,fee_cents=?,fee_currency=?,shipped=?,
+        $method=$syncReimbursement?creator_payout_input($_POST,$fee,$old):null;
+        db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,created_day=?,fee_cents=?,fee_currency=?,payment_method=?,shipped=?,
             recovered_day=?,videos=?,ver=ver+1 WHERE id=? AND account_id=?')
-            ->execute([$creatorId,$product,$createdDay,$fee,$currency,$shipped,$recoveredDay,$videos,$id,$accountId]);
+            ->execute([$creatorId,$product,$createdDay,$fee,$currency,$method,$shipped,$recoveredDay,$videos,$id,$accountId]);
         creator_replace_sample_products($id,$products);
-        if ($syncReimbursement) reimbursement_sync_creator($id,$old['fee_cents']===null && $fee!==null,(int)$old['creator_id']);
+        if ($syncReimbursement) reimbursement_sync_creator($id,$old);
     }
 }
 
