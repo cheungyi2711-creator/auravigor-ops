@@ -228,7 +228,7 @@ function creator_deal_list(array $scope,int $root=0): void
                 <td><span class="record-chip <?=$done?'done':'deal-pending'?>"><?=h($status)?></span></td>
                 <td><?php if (!$item['posts']) echo '—'; foreach ($item['posts'] as $post): ?><div><?=h($post['day'].' × '.$post['videos'])?></div><?php endforeach; ?></td>
                 <td><div class="row-actions">
-                  <?php if ($known) echo rec_link('outreach',tx('登记发布','Log videos'),$scope+['mode'=>'publish','deal'=>$id]); ?>
+                  <?php if (creator_has_publication_log($item)) echo rec_link('outreach',tx('登记发布','Log videos'),$scope+['mode'=>'publish','deal'=>$id]); ?>
                   <?=rec_link('outreach',tx('编辑','Edit'),$scope+['edit'=>$id])?>
                   <?=rec_link('outreach',tx('删除','Delete'),$scope+['remove'=>$id],'record-danger')?>
                 </div></td>
@@ -317,7 +317,7 @@ function creator_publication_form(array $scope,array $row): void
     $blank=['day'=>date('Y-m-d'),'videos'=>''];
     ?>
     <section class="record-panel">
-      <h2><?=h(tx('登记发布','Log videos').' · '.$row['contact_handle'].' · '.tx('第 '.$row['deal_no'].' 次合作','Deal #'.$row['deal_no']))?></h2>
+      <h2><?=h(tx('登记发布','Log videos').' · '.$row['creator_name'].' · '.tx('第 '.$row['deal_no'].' 次合作','Deal #'.$row['deal_no']))?></h2>
       <p class="record-hint"><?=h(tx('约定 '.$row['agreed_videos'].' 条。按实际发布日期登记，每行只填本次新增数量。','Agreed videos: '.$row['agreed_videos'].'. Record each publication on its actual date. Enter only new videos in each row.'))?></p>
       <form method="post" class="record-form" data-publications data-was-published="<?=$row['videos']?'1':'0'?>">
         <?php creator_action_fields('publication-save',$row); ?>

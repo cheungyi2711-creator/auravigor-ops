@@ -235,7 +235,7 @@ function creator_outreach_page(): void
     }
     if ($isTiktok && in_array($mode,['repeat','publish'],true)) {
         $deal=creator_deal($id,rec_unsigned($_GET['deal']??0));
-        if (!$deal || ($mode==='publish' && !$deal['contact_handle'])) creator_not_found('outreach',$scope);
+        if (!$deal || ($mode==='publish' && !creator_has_publication_log($deal))) creator_not_found('outreach',$scope);
         elseif ($mode==='repeat') creator_deal_form($scope,$deal,true);
         else creator_publication_form($scope,$deal);
         return;
@@ -433,6 +433,7 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
     foreach ($creators as $person) $names[(int)$person['id']]=$person['name'].($person['handle']!==''?' · '.$person['handle']:'');
     $products=creator_products($scope,$account);
     $isTiktok=$account['channel_code']==='tiktok';
+    $hasLog=$isTiktok && creator_has_publication_log($row);
     $paid=$_POST['paid']??(isset($row['fee_cents'])?'yes':'no');
     $fee=creator_saved_value('fee_cents',[],isset($row['fee_cents'])?number_format($row['fee_cents']/100,2,'.',''):'');
     $currency=creator_saved_value('fee_currency',$row,'USD');
@@ -493,6 +494,10 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
             <div class="field-wide" data-visible-when="product_ids[]!=" <?=$showProduct?'':'hidden'?>>
               <div class="field-grid">
                 <?php creator_control('shipped',tx('是否已寄样','Sample shipped'),'enum',$shipped,false,creator_shipment_choices()); ?>
+                <?php if ($hasLog): ?>
+                  <?php creator_control('agreed_videos',tx('约定视频数量（条）','Agreed videos'),'positive',creator_saved_value('agreed_videos',$row)); ?>
+                  <div class="field-wide"><?=rec_link('outreach',tx('登记发布','Log videos'),$scope+['mode'=>'publish','deal'=>$row['id']])?></div>
+                <?php else: ?>
                 <?php creator_control('recovered',tx('达人是否已发布视频','Has the creator published videos?'),'enum',$published,false,creator_return_choices()); ?>
                 <div class="field-wide" data-visible-when="recovered=yes" <?=$showPublication?'':'hidden'?>>
                   <div class="field-grid">
@@ -506,6 +511,7 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
                         value="<?=h(is_scalar($countValue)?$countValue:'')?>" data-required-when-visible <?=$showPublication?'required':''?>></div>
                   </div>
                 </div>
+                <?php endif; ?>
               </div>
             </div>
           </div>

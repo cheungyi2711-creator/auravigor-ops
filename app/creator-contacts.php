@@ -220,6 +220,12 @@ function creator_deal(int $shop,int $id): array
         WHERE w.account_id=? AND w.id=?",[$shop,$id]);
 }
 
+// Older directory-linked deals can also have an agreed count and a publication log.
+function creator_has_publication_log(array $deal): bool
+{
+    return isset($deal['agreed_videos'],$deal['product_id']);
+}
+
 function creator_publication_rows(int $id): array
 {
     return rec_all('SELECT recovered_day AS day,videos FROM op_creator_publications WHERE id=? ORDER BY recovered_day',[$id]);
@@ -263,8 +269,9 @@ function creator_deal_post(array $scope,string $action): void
     $id=(int)$deal['id'];
     $original=(int)($deal['original_id']??$id);
     $first=$original===$id?$deal:creator_deal($shop,$original);
-    if (!$first || ($action!=='repeat-add' && $deal['contact_handle']===null)) throw creator_stale();
+    if (!$first || ($action==='deal-edit' && $deal['contact_handle']===null)) throw creator_stale();
     if ($action==='publication-save') {
+        if (!creator_has_publication_log($deal)) throw creator_stale();
         creator_save_publications($deal);
     } else {
         $day=creator_actual_day('created_day',tx('合作日期','Collaboration date'));

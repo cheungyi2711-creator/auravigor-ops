@@ -395,12 +395,21 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
     }
     $products=creator_sample_products_input($scope,$account);
     $product=$products[0]??null;
+    $hasLog=$syncReimbursement && creator_has_publication_log($old??[]);
+    if ($hasLog && !$product) throw new DomainException(tx('请至少选择一款寄样产品。','Select at least one sample product.'));
     $shipped=0;
     $recoveredDay=null;
     $videos=0;
     if ($product!==null) {
         $shipped=creator_field('shipped','enum',tx('是否已寄样','Sample shipped'),true,creator_shipment_choices())==='yes' ? 1 : 0;
-        if (creator_field('recovered','enum',tx('达人是否已发布视频','Has the creator published videos?'),true,creator_return_choices())==='yes') {
+        if ($hasLog) {
+            // Editing a fee or a sample must not rewrite the first day of a multi-day log.
+            $recoveredDay=$old['recovered_day'];
+            $videos=$old['videos'];
+            if ($recoveredDay!==null && $createdDay>$recoveredDay) {
+                throw new DomainException(tx('合作日期不能晚于首次发布日期。','The collaboration date cannot follow the first publication.'));
+            }
+        } elseif (creator_field('recovered','enum',tx('达人是否已发布视频','Has the creator published videos?'),true,creator_return_choices())==='yes') {
             $recoveredDay=creator_actual_day('recovered_day',tx('视频发布日期','Video publication date'));
             $videos=creator_field('videos','positive',tx('发布数量','Videos published'));
         }
@@ -418,9 +427,11 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
         creator_replace_sample_products($id,$products);
     } else {
         $method=$syncReimbursement?creator_payout_input($_POST,$fee,$old):null;
+        $agreed=$hasLog && isset($_POST['agreed_videos'])
+            ? creator_field('agreed_videos','positive',tx('约定视频数量','Agreed videos')) : $old['agreed_videos'];
         db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,created_day=?,fee_cents=?,fee_currency=?,payment_method=?,shipped=?,
-            recovered_day=?,videos=?,ver=ver+1 WHERE id=? AND account_id=?')
-            ->execute([$creatorId,$product,$createdDay,$fee,$currency,$method,$shipped,$recoveredDay,$videos,$id,$accountId]);
+            recovered_day=?,videos=?,agreed_videos=?,ver=ver+1 WHERE id=? AND account_id=?')
+            ->execute([$creatorId,$product,$createdDay,$fee,$currency,$method,$shipped,$recoveredDay,$videos,$agreed,$id,$accountId]);
         creator_replace_sample_products($id,$products);
         if ($syncReimbursement) reimbursement_sync_creator($id,$old);
     }
