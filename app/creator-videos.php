@@ -5,9 +5,8 @@ require_once __DIR__.'/media-delivery.php';
 
 const MEDIA_UPLOAD_LIMIT=64*1024*1024;
 const MEDIA_BATCH_LIMIT=20;
-const MEDIA_REFERENCE_SOURCES=['creator-videos','owned-assets','ai-assets'];
 
-function media_library_init(): void
+function media_files_init(): void
 {
     records_init();
     $query="SELECT sql FROM sqlite_master WHERE type='table' AND name='op_media_files'";
@@ -68,52 +67,78 @@ SQL);
     }
 }
 
-function media_reference_source(int $id): bool
+// Material categories survive changes to a shop's catalog. Existing file IDs and
+// their original links are preserved, but new files only use the material catalog.
+function media_library_init(): void
 {
-    return (bool)rec_scalar("SELECT 1 FROM op_media_files WHERE library IN (?,?,?) AND content_type LIKE 'video/%' AND id=?",
-        [...MEDIA_REFERENCE_SOURCES,$id]);
+    static $ready=false;
+    if ($ready) return;
+    media_files_init();
+    $hasColumn="SELECT 1 FROM pragma_table_info('op_media_files') WHERE name='media_product_id'";
+    $missing="SELECT 1 FROM op_products p WHERE trim(p.name)<>'' AND NOT EXISTS
+        (SELECT 1 FROM op_media_products m WHERE m.name=trim(p.name)) LIMIT 1";
+    if (rec_scalar($hasColumn) && !rec_scalar($missing)) {
+        $ready=true;
+        return;
+    }
+    $db=db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $db->exec(<<<'SQL'
+CREATE TABLE IF NOT EXISTS op_media_products (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (trim(name)<>'')
+);
+INSERT OR IGNORE INTO op_media_products(name)
+    SELECT trim(name) FROM op_products WHERE trim(name)<>'' ORDER BY id;
+SQL);
+        if (!rec_scalar($hasColumn)) {
+            $db->exec(<<<'SQL'
+ALTER TABLE op_media_files ADD COLUMN media_product_id INTEGER REFERENCES op_media_products(id);
+UPDATE op_media_files SET media_product_id=(
+    SELECT m.id FROM op_products p JOIN op_media_products m ON m.name=trim(p.name)
+    WHERE p.id=op_media_files.product_id
+) WHERE product_id IS NOT NULL;
+CREATE INDEX op_media_by_category ON op_media_files(library,media_product_id,id DESC);
+SQL);
+            if (rec_scalar('SELECT 1 FROM op_media_files WHERE product_id IS NOT NULL AND media_product_id IS NULL LIMIT 1')
+                || $db->query('PRAGMA foreign_key_check(op_media_files)')->fetch()) {
+                throw new RuntimeException('Media categories could not be migrated');
+            }
+        }
+        $db->exec('COMMIT');
+        $ready=true;
+    } catch (Throwable $error) {
+        $db->exec('ROLLBACK');
+        throw $error;
+    }
 }
 
-function media_scope(string $page): array
+function media_product_exists(int $id): bool
 {
-    if ($page==='script-files' && ($_GET['product']??'')!=='') {
-        $product=rec_unsigned($_GET['product']);
-        if (!$product || !rec_scalar('SELECT 1 FROM op_products WHERE id=?',[$product])) {
-            throw new DomainException(tx('找不到这个产品。','The product could not be found.'));
-        }
-        return ['source'=>null,'product'=>$product,'query'=>['product'=>$product]];
+    return $id>0 && rec_scalar('SELECT 1 FROM op_media_products WHERE id=?',[$id]);
+}
+
+function media_scope(): array
+{
+    $raw=$_GET['product']??'';
+    if ($raw==='') return ['product'=>null,'query'=>[]];
+    $product=rec_unsigned($raw);
+    if (!media_product_exists($product)) {
+        throw new DomainException(tx('找不到这个商品。','The product could not be found.'));
     }
-    $raw=$_GET['source']??'';
-    if ($page!=='reference-videos' || $raw==='') return ['source'=>null,'product'=>null,'query'=>[]];
-    $source=rec_unsigned($raw);
-    if (!$source || !media_reference_source($source)) {
-        throw new DomainException(tx('找不到这条原视频。','The original video could not be found.'));
-    }
-    return ['source'=>$source,'product'=>null,'query'=>['source'=>$source]];
+    return ['product'=>$product,'query'=>['product'=>$product]];
 }
 
 function media_library_filter(string $page,array $scope): array
 {
-    if ($scope['source']!==null) return ['f.library=? AND f.reference_for=?',[$page,$scope['source']]];
-    if ($scope['product']!==null) return ['f.library=? AND f.product_id=?',[$page,$scope['product']]];
+    if ($scope['product']!==null) return ['f.library=? AND f.media_product_id=?',[$page,$scope['product']]];
     return ['f.library=?',[$page]];
 }
 
-function media_requires_product(string $page): bool
+function media_product_options(): array
 {
-    return in_array($page,['owned-assets','ai-assets','briefs','script-files'],true);
-}
-
-function media_product_options(string $page): array
-{
-    if ($page!=='briefs') return rec_rel_options('product');
-
-    // Briefs are shared. Keep one stable product ID per name for the existing file references.
-    $rows=rec_all("SELECT id,trim(name) AS label FROM op_products
-        WHERE id IN (SELECT MIN(id) FROM op_products WHERE trim(name)<>''
-            GROUP BY trim(name) COLLATE NOCASE)
-        ORDER BY label COLLATE NOCASE");
-    return array_column($rows,'label','id');
+    return array_column(rec_all('SELECT id,name FROM op_media_products ORDER BY name'),'name','id');
 }
 
 function media_compact_actions(string $page): bool
@@ -247,13 +272,12 @@ function media_upload(string $page,array $scope): never
     if (!$accepted) {
         throw new DomainException(tx('文件格式不受支持，或文件内容与后缀不一致。','The format is unsupported or the file does not match its extension.'));
     }
-    $requiresProduct=media_requires_product($page);
-    $product=$requiresProduct ? rec_unsigned($_POST['product_id']??'') : null;
-    if ($requiresProduct && !$product) {
-        throw new DomainException(tx('请选择产品。','Select a product.'));
+    $product=rec_unsigned($_POST['product_id']??'');
+    if (!$product) {
+        throw new DomainException(tx('请选择商品。','Select a product.'));
     }
     if ($scope['product']!==null && $product!==$scope['product']) {
-        throw new DomainException(tx('请选择当前产品。','Select the current product.'));
+        throw new DomainException(tx('请选择当前商品。','Select the current product.'));
     }
     $db=db();
     $crc=hash_file('crc32b',$path);
@@ -263,15 +287,15 @@ function media_upload(string $page,array $scope): never
     $db->exec('BEGIN IMMEDIATE');
     $moved=false;
     try {
-        if ($requiresProduct && !rec_scalar('SELECT 1 FROM op_products WHERE id=?',[$product])) {
-            throw new DomainException(tx('请选择有效的产品。','Select an available product.'));
+        if (!media_product_exists($product)) {
+            throw new DomainException(tx('请选择有效的商品。','Select an available product.'));
         }
         $moved=move_uploaded_file($path,$dest);
         if (!$moved) throw new DomainException(tx('上传文件未能保存。请稍后再试。','The upload could not be saved. Try again shortly.'));
         @chmod($dest,0600);
-        $db->prepare('INSERT INTO op_media_files(library,product_id,reference_for,disk_name,filename,content_type,bytes,crc,uploaded_at)
-            VALUES (?,?,?,?,?,?,?,?,?)')->execute([
-                $page,$product,$scope['source'],$disk,media_safe_name($file['name'],$type[1]),$type[0],$bytes,$crc,time(),
+        $db->prepare('INSERT INTO op_media_files(library,media_product_id,disk_name,filename,content_type,bytes,crc,uploaded_at)
+            VALUES (?,?,?,?,?,?,?,?)')->execute([
+                $page,$product,$disk,media_safe_name($file['name'],$type[1]),$type[0],$bytes,$crc,time(),
             ]);
         $db->exec('COMMIT');
     } catch (Throwable $error) {
@@ -279,8 +303,8 @@ function media_upload(string $page,array $scope): never
         if ($moved) @unlink($dest);
         throw $error;
     }
-    $destination=$page==='script-files' && $scope['product']!==null
-        ? rec_url('scripts',$scope['query']+['saved_media'=>'1'])
+    $destination=$page==='script-files'
+        ? rec_url('scripts',['product'=>$product,'saved_media'=>'1'])
         : rec_url($page,$scope['query']+['saved'=>'1']);
     header('Location: '.$destination,true,303);
     exit;
@@ -289,14 +313,14 @@ function media_upload(string $page,array $scope): never
 function media_find(string $page,array $scope,int $id): array
 {
     [$filter,$params]=media_library_filter($page,$scope);
-    return rec_one("SELECT f.*,p.name product_name FROM op_media_files f LEFT JOIN op_products p ON p.id=f.product_id
+    return rec_one("SELECT f.*,p.name product_name FROM op_media_files f LEFT JOIN op_media_products p ON p.id=f.media_product_id
         WHERE $filter AND f.id=?", [...$params,$id]);
 }
 
 function media_library_post(string $page): never
 {
     media_library_init();
-    $scope=media_scope($page);
+    $scope=media_scope();
     switch ($_POST['video_action']??null) {
         case 'upload':
             media_upload($page,$scope);
@@ -314,7 +338,7 @@ function media_library_file(string $page): never
     if (!logged_in()) { http_response_code(404); exit; }
     media_library_init();
     try {
-        $scope=media_scope($page);
+        $scope=media_scope();
     } catch (DomainException) {
         http_response_code(404);
         exit;
@@ -331,7 +355,7 @@ function media_library_page(string $page): void
 {
     media_library_init();
     try {
-        $scope=media_scope($page);
+        $scope=media_scope();
     } catch (DomainException $error) {
         if (http_response_code()<400) http_response_code(404);
         echo '<div class="record-empty">'.h($error->getMessage()).'</div>';
@@ -374,37 +398,35 @@ function media_upload_form(string $page,array $scope): void
         'script-files'=>[tx('上传脚本文件','Upload script files'),'.zip,.pdf,.docx,.xlsx,.pptx,.txt,.jpg,.jpeg,.png,.webp','ZIP、PDF、DOCX、XLSX、PPTX、TXT、JPG、PNG、WebP'],
         default=>[tx('上传素材','Upload media'),'.jpg,.jpeg,.png,.webp,.mp4,.webm,.mov','JPG、PNG、WebP、MP4、WebM、MOV'],
     };
-    $requireProduct=media_requires_product($page);
-    $product=$scope['product'];
-    $products=$requireProduct && $product===null ? media_product_options($page) : [];
-    $actionQuery=$scope['query']+(media_compact_actions($page)?['mode'=>'new']:[]);
+    $products=media_product_options();
+    $selected=rec_unsigned($_POST['product_id']??$scope['product']??'');
+    $actionQuery=media_compact_actions($page)?['mode'=>'new']:[];
     ?>
     <section class="record-panel">
       <h2><?=h($heading)?></h2>
       <p class="record-hint"><?=h($formats)?> · <?=tx('每个文件最大 64 MB','Up to 64 MB per file')?></p>
-      <form class="record-form" action="<?=h(rec_url($page,$actionQuery))?>" method="post" enctype="multipart/form-data"<?=$requireProduct?' data-product-upload':''?>>
+      <form class="record-form" action="<?=h(rec_url($page,$actionQuery))?>" method="post" enctype="multipart/form-data" data-product-upload>
         <?=csrf_field()?>
         <input type="hidden" name="video_action" value="upload">
         <input type="hidden" name="MAX_FILE_SIZE" value="<?=MEDIA_UPLOAD_LIMIT?>">
         <div class="field-grid">
           <label class="field"><?=tx('选择文件','Choose file')?><input type="file" name="media_file" accept="<?=h($accept)?>" required></label>
-          <?php if ($requireProduct && $product===null): ?>
-          <label class="field"><?=tx('产品','Product')?>
+          <label class="field"><?=tx('商品','Product')?>
             <select name="product_id" required>
-              <option value=""><?=tx('请选择产品','Choose a product')?></option>
+              <option value=""><?=tx('请选择商品','Choose a product')?></option>
               <?php foreach($products as $id=>$label): ?>
-              <option value="<?=h($id)?>"<?=rec_unsigned($_POST['product_id']??'')===(int)$id?' selected':''?>><?=h($label)?></option>
+              <option value="<?=h($id)?>"<?=$selected===(int)$id?' selected':''?>><?=h($label)?></option>
               <?php endforeach; ?>
             </select>
           </label>
-          <?php elseif ($requireProduct): ?>
-          <input type="hidden" name="product_id" value="<?=h($product)?>">
-          <?php endif; ?>
         </div>
-        <?php if ($requireProduct && $product===null && !$products): ?>
-          <p class="record-hint"><?=tx('请先添加产品，再上传文件。','Add a product before uploading a file.')?></p>
+        <?php if (!$products): ?>
+          <p class="record-hint"><?=tx('请先添加商品，再上传文件。','Add a product before uploading a file.')?></p>
         <?php endif; ?>
-        <div class="row-actions"><button class="record-button" type="submit"><?=tx('上传','Upload')?></button></div>
+        <div class="row-actions">
+          <button class="record-button" type="submit" disabled><?=tx('上传','Upload')?></button>
+          <span class="muted" data-upload-hint><?=tx('请选择商品和文件后上传。','Select a product and a file to upload.')?></span>
+        </div>
       </form>
     </section>
     <?php
@@ -417,17 +439,29 @@ function media_list(string $page,array $scope): void
     $pageKey=$embedded?'media_pg':'pg';
     $navigation=$embedded?'scripts':$page;
     $compact=media_compact_actions($page);
-    $products=media_requires_product($page);
+    $products=media_product_options();
     [$filter,$params]=media_library_filter($page,$scope);
     $total=(int)rec_scalar("SELECT COUNT(*) FROM op_media_files f WHERE $filter",$params);
     $last=max(1,(int)ceil($total/MEDIA_BATCH_LIMIT));
     $current=min($last,max(1,rec_unsigned($_GET[$pageKey]??'')));
     $offset=($current-1)*MEDIA_BATCH_LIMIT;
-    $rows=rec_all("SELECT f.*,p.name product_name FROM op_media_files f LEFT JOIN op_products p ON p.id=f.product_id
+    $rows=rec_all("SELECT f.*,p.name product_name FROM op_media_files f LEFT JOIN op_media_products p ON p.id=f.media_product_id
         WHERE $filter ORDER BY f.id DESC LIMIT ".MEDIA_BATCH_LIMIT.' OFFSET '.$offset,$params);
     ?>
     <section class="record-panel media-list">
-      <div class="section-title"><h2><?=$page==='reference-videos'?tx('参考视频','Reference videos'):tx('已上传文件','Uploaded files')?></h2></div>
+      <div class="record-tools">
+        <h2><?=$page==='reference-videos'?tx('参考视频','Reference videos'):tx('已上传文件','Uploaded files')?></h2>
+        <form class="record-filter" method="get">
+          <input type="hidden" name="p" value="<?=h($navigation)?>">
+          <select name="product" aria-label="<?=tx('按商品筛选','Filter by product')?>" data-media-filter>
+            <option value=""><?=tx('全部商品','All products')?></option>
+            <?php foreach ($products as $id=>$label): ?>
+              <option value="<?=h($id)?>"<?=$scope['product']===(int)$id?' selected':''?>><?=h($label)?></option>
+            <?php endforeach; ?>
+          </select>
+          <noscript><button class="record-button secondary" type="submit"><?=tx('查看','View')?></button></noscript>
+        </form>
+      </div>
       <?php if ($compact || $rows): ?>
         <form method="post" action="<?=h(rec_url($page,$query+['pg'=>$current]))?>">
           <?=csrf_field()?>
@@ -442,13 +476,13 @@ function media_list(string $page,array $scope): void
           <?php endif; ?>
       <?php endif; ?>
       <?php if (!$rows): ?>
-        <div class="record-empty"><strong><?=$page==='reference-videos' && $scope['source']!==null
-            ? tx('这条原视频还没有参考视频。','This original has no reference videos yet.')
+        <div class="record-empty"><strong><?=$scope['product']!==null
+            ? tx('该商品还没有上传文件。','No files for this product yet.')
             : tx('还没有上传文件。','No files uploaded yet.')?></strong></div>
       <?php else: ?>
           <div class="record-table-wrap"><table class="record-table">
             <thead><tr><th scope="col"><?=tx('选择','Select')?></th><th scope="col"><?=tx('文件名','Filename')?></th>
-              <?php if($products): ?><th scope="col"><?=tx('产品','Product')?></th><?php endif; ?>
+              <th scope="col"><?=tx('商品','Product')?></th>
               <th scope="col"><?=tx('大小','Size')?></th><th scope="col"><?=tx('上传日期','Uploaded')?></th>
               <?php if(!$compact): ?><th scope="col"><?=tx('操作','Actions')?></th><?php endif; ?>
             </tr></thead>
@@ -460,7 +494,7 @@ function media_list(string $page,array $scope): void
                 <td><?=$compact && media_previewable($row['content_type'])
                     ? rec_link($page,$row['filename'],$query+['view'=>$id,'pg'=>$current])
                     : h($row['filename'])?></td>
-                <?php if ($products): ?><td><?=h($row['product_name']??'—')?></td><?php endif; ?>
+                <td><?=h($row['product_name']??tx('未分类','Uncategorized'))?></td>
                 <td><?=h(number_format($row['bytes']/1048576,2))?> MB</td>
                 <td><?=h(date('Y-m-d',(int)$row['uploaded_at']))?></td>
                 <?php if (!$compact): ?>
@@ -500,7 +534,7 @@ function media_preview(string $page,array $query,array $row): void
     ?>
     <section class="record-panel">
       <h2><?=h($row['filename'])?></h2>
-      <?php if (media_requires_product($page)): ?><p class="muted"><?=h(tx('产品','Product'))?> <?=h($row['product_name']??'—')?></p><?php endif; ?>
+      <p class="muted"><?=h(tx('商品','Product'))?> <?=h($row['product_name']??tx('未分类','Uncategorized'))?></p>
       <div class="media-preview">
         <?php if (str_starts_with($row['content_type'],'image/')): ?>
           <img src="<?=h($url)?>" alt="<?=h($row['filename'])?>">
@@ -510,9 +544,6 @@ function media_preview(string $page,array $query,array $row): void
       </div>
       <div class="form-actions">
         <?=rec_link($page,tx('下载文件','Download file'),$file+['download'=>'1'],'record-button')?>
-        <?php if (in_array($page,MEDIA_REFERENCE_SOURCES,true) && str_starts_with($row['content_type'],'video/')): ?>
-          <?=rec_link('reference-videos',tx('查看参考视频','View reference videos'),['source'=>(int)$row['id']],'record-button secondary')?>
-        <?php endif; ?>
         <?=rec_link($page,tx('返回列表','Back to list'),$query+($pg>1?['pg'=>$pg]:[]),'record-button secondary')?>
       </div>
     </section>

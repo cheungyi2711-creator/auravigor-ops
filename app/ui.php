@@ -108,7 +108,7 @@ function html_start(string $title, bool $showBanner = false): void
 {
     echo '<!doctype html><html lang="'.(lang_en()?'en':'zh-CN').'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="color-scheme" content="light"><title>'.h($title).' · AuraVigor</title><link rel="icon" href="brand.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css?v=16">';
     if ($showBanner) echo '<link rel="stylesheet" href="banner.css?v=2">';
-    echo '<script defer src="app.js?v=11"></script></head><body>';
+    echo '<script defer src="app.js?v=12"></script></head><body>';
 }
 
 function friendly_day(): string

@@ -7,18 +7,22 @@ function scripts_init(): void
 {
     static $ready=false;
     if ($ready) return;
-    records_init();
-    if (rec_scalar("SELECT 1 FROM sqlite_master WHERE type='table' AND name='op_scripts'")) {
+    media_library_init();
+    $schema="SELECT sql FROM sqlite_master WHERE type='table' AND name='op_scripts'";
+    if (str_contains((string)rec_scalar($schema),'REFERENCES op_media_products')) {
         $ready=true;
         return;
     }
     $db=db();
     $db->exec('BEGIN IMMEDIATE');
     try {
+        $previous=(string)rec_scalar($schema);
+        $migrate=$previous!=='' && !str_contains($previous,'REFERENCES op_media_products');
+        if ($migrate) $db->exec('ALTER TABLE op_scripts RENAME TO op_scripts_by_shop');
         $db->exec(<<<'SQL'
 CREATE TABLE IF NOT EXISTS op_scripts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    product_id INTEGER NOT NULL REFERENCES op_products(id),
+    product_id INTEGER NOT NULL REFERENCES op_media_products(id),
     title TEXT NOT NULL,
     body TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -26,8 +30,25 @@ CREATE TABLE IF NOT EXISTS op_scripts (
     ver INTEGER NOT NULL DEFAULT 1,
     UNIQUE(product_id,request_key)
 );
-CREATE INDEX IF NOT EXISTS op_scripts_by_product ON op_scripts(product_id,updated_at DESC,id DESC);
 SQL);
+        if ($migrate) {
+            $db->exec(<<<'SQL'
+INSERT INTO op_scripts(id,product_id,title,body,updated_at,request_key,ver)
+    SELECT s.id,m.id,s.title,s.body,s.updated_at,s.request_key,s.ver
+    FROM op_scripts_by_shop s LEFT JOIN op_products p ON p.id=s.product_id
+    LEFT JOIN op_media_products m ON m.name=trim(p.name);
+-- Keep deleted script IDs reserved so old links cannot point to new content.
+UPDATE sqlite_sequence SET seq=max(seq,coalesce(
+    (SELECT seq FROM sqlite_sequence WHERE name='op_scripts_by_shop'),0))
+    WHERE name='op_scripts';
+SQL);
+            if (rec_scalar('SELECT COUNT(*) FROM op_scripts_by_shop')!==rec_scalar('SELECT COUNT(*) FROM op_scripts')
+                || $db->query('PRAGMA foreign_key_check(op_scripts)')->fetch()) {
+                throw new RuntimeException('Scripts could not be migrated');
+            }
+            $db->exec('DROP TABLE op_scripts_by_shop');
+        }
+        $db->exec('CREATE INDEX IF NOT EXISTS op_scripts_by_product ON op_scripts(product_id,updated_at DESC,id DESC)');
         $db->exec('COMMIT');
         $ready=true;
     } catch (Throwable $error) {
@@ -60,7 +81,7 @@ function scripts_post(): void
     $action=$_POST['record_action']??null;
     $expected=['new'=>'add','edit'=>'edit','remove'=>'delete'];
     if (!isset($expected[$mode]) || $expected[$mode]!==$action ||
-        !rec_scalar('SELECT 1 FROM op_products WHERE id=?',[$productId])) {
+        !media_product_exists($productId)) {
         throw new DomainException(tx('请选择商品并打开对应的脚本表单。','Select a product and open the matching script form.'));
     }
 
@@ -82,7 +103,7 @@ function scripts_post(): void
                 throw new DomainException(tx('表单已失效，请重新打开。','This form expired. Reopen it.'));
             }
             $stmt=$db->prepare('INSERT INTO op_scripts(product_id,title,body,updated_at,request_key)
-                SELECT id,?,?,?,? FROM op_products WHERE id=? ON CONFLICT(product_id,request_key) DO NOTHING');
+                SELECT id,?,?,?,? FROM op_media_products WHERE id=? ON CONFLICT(product_id,request_key) DO NOTHING');
             $stmt->execute([$title,$body,$now,$key,$productId]);
             if ($stmt->rowCount()!==1 && !rec_scalar('SELECT 1 FROM op_scripts WHERE product_id=? AND request_key=? AND title=? AND body=?',
                 [$productId,$key,$title,$body])) {
@@ -101,47 +122,32 @@ function scripts_page(): void
 {
     scripts_init();
     [$mode,$productId,$script]=scripts_context();
-    $products=rec_rel_options('product');
-    if (!$products) {
-        ?>
-        <section class="record-panel"><div class="record-empty">
-            <strong><?=h(tx('还没有店铺商品','No store products yet'))?></strong>
-            <p><?=h(tx('添加商品后，就可以为它保存脚本。','Add a product to save scripts for it.'))?></p>
-            <?=rec_link('products',tx('添加商品','Add a product'),['mode'=>'new'],'record-button')?>
-        </div></section>
-        <?php
-        return;
-    }
+    $products=media_product_options();
     if ($mode && isset($products[$productId]) && ($mode==='new' || $script)) {
         scripts_detail($mode,$productId,$products[$productId],$script);
         return;
     }
-    if ($mode) echo '<p class="record-notice">'.h(tx('找不到这个脚本或商品。','This script or product could not be found.')).'</p>';
+    if ($mode) {
+        echo '<p class="record-notice">'.h(tx('找不到这个脚本或商品。','This script or product could not be found.')).'</p>';
+        return;
+    }
     if (in_array($_GET['saved']??null,['add','edit','delete'],true)) {
         $label=($_GET['saved']==='delete') ? tx('脚本已删除。','Script deleted.') : tx('脚本已保存。','Script saved.');
         echo '<p class="record-notice" role="status">'.h($label).'</p>';
     }
+    media_library_page('script-files');
+    if (($_GET['product']??'')!=='' && !isset($products[$productId])) return;
     ?>
     <section class="record-panel">
         <div class="record-tools">
-            <form class="record-filter" method="get">
-                <input name="p" type="hidden" value="scripts">
-                <select name="product" aria-label="<?=h(tx('选择商品','Select a product'))?>" required>
-                    <option value=""><?=h(tx('选择商品','Select a product'))?></option>
-                    <?php foreach ($products as $id=>$label): ?>
-                        <option value="<?=h($id)?>" <?=(int)$id===$productId?'selected':''?>><?=h($label)?></option>
-                    <?php endforeach; ?>
-                </select>
-                <button class="record-button secondary" type="submit"><?=h(tx('查看','View'))?></button>
-            </form>
+            <h2><?=h(tx('文字脚本','Text scripts'))?><?=isset($products[$productId])?' · '.h($products[$productId]):''?></h2>
             <?php if (isset($products[$productId])): ?>
                 <?=rec_link('scripts',tx('＋ 新增脚本','+ Add script'),['product'=>$productId,'mode'=>'new'],'record-button')?>
             <?php endif; ?>
         </div>
         <?php if (isset($products[$productId])) scripts_list($productId);
-        else echo '<div class="record-empty"><strong>'.h(tx('选择商品后查看脚本','Select a product to view its scripts')).'</strong></div>'; ?>
+        else echo '<p class="record-hint">'.h(tx('在上方「全部商品」中选择商品，即可查看或新增文字脚本。','Use the product filter above to view or write scripts.')).'</p>'; ?>
     </section>
-    <?php if ($mode==='' && isset($products[$productId])) media_library_page('script-files'); ?>
     <?php
 }
 

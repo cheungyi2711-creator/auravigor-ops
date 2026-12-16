@@ -82,10 +82,6 @@ try {
     }
     if ($page==='login') go('p=home');
     if (!$post && $page==='materials' && ($_GET['view']??'')==='creator') go('p=creator-videos');
-    if ($page==='creator-videos' && (isset($_GET['channel']) || isset($_GET['account']))) {
-        unset($_GET['channel'],$_GET['account']);
-        if (!$post) go(http_build_query($_GET));
-    }
     if (!array_key_exists($page,ui_pages())) {
         http_response_code(404);
         $error=tx('找不到这个页面。','That page could not be found.');
@@ -106,6 +102,10 @@ try {
     }
     $mediaPage=workspace_media_page($page);
     if ($mediaPage || $page==='scripts') {
+        if (isset($_GET['channel']) || isset($_GET['account']) || isset($_GET['source']) || isset($_GET['creator'])) {
+            unset($_GET['channel'],$_GET['account'],$_GET['source'],$_GET['creator']);
+            if (!$post) go(http_build_query($_GET));
+        }
         require_once dirname(__DIR__).'/app/creator-videos.php';
         if ($mediaPage && !$post && isset($_GET['file'])) media_library_file($page);
     }

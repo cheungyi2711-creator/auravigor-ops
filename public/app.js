@@ -41,12 +41,20 @@ if (vault) {
 }
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 
+for (const filter of document.querySelectorAll('[data-media-filter]')) {
+    filter.addEventListener('change', () => filter.form.requestSubmit());
+}
+
 for (const form of document.querySelectorAll('[data-product-upload]')) {
     const file = form.elements.namedItem('media_file');
     const product = form.elements.namedItem('product_id');
     const submit = form.querySelector('button[type="submit"]');
     if (!file || !product || !submit) continue;
-    const update = () => { submit.disabled = !file.files?.length || !product.value; };
+    const hint = form.querySelector('[data-upload-hint]');
+    const update = () => {
+        submit.disabled = !file.files?.length || !product.value;
+        if (hint) hint.hidden = !submit.disabled;
+    };
     form.addEventListener('change', update);
     update();
 }
