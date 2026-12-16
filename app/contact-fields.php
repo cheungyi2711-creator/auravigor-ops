@@ -196,7 +196,7 @@ function creator_deal_list(array $scope,int $root=0): void
       <?php foreach ($groups as $items):
           $latest=$items[count($items)-1];
           $pending=array_sum(array_map(static fn($d)=>max(0,(int)$d['agreed_videos']-$d['published']),$items));
-          $origin=creator_contact_origins()[$latest['origin']]??'';
+          $origin=creator_contact_origins()[$latest['origin']??$latest['legacy_origin']]??'';
           $canRepeat=preg_match('/^@?[a-z0-9._]{1,64}$/iD',$latest['creator_name']); ?>
         <section class="deal-group">
           <div class="row-actions">
@@ -266,7 +266,7 @@ function creator_deal_form(array $scope,array $row,bool $repeat): void
           <label class="field"><?=tx('合作日期','Collaboration date')?>
             <input type="date" name="created_day" value="<?=h(is_string($day)?$day:'')?>" max="<?=date('Y-m-d')?>" required <?=$first?'readonly':''?>>
           </label>
-          <?php creator_control('origin',tx('达人地区','Location'),'enum',$_POST['origin']??$row['origin']??'foreign',true,creator_contact_origins()); ?>
+          <?php creator_control('origin',tx('达人地区','Location'),'enum',$_POST['origin']??$row['origin']??$row['legacy_origin']??'foreign',true,creator_contact_origins()); ?>
           <?php creator_control('agreed_videos',tx('约定视频数量（条）','Agreed videos'),'positive',$_POST['agreed_videos']??($repeat?'':$row['agreed_videos'])); ?>
           <?php creator_control('paid',tx('是否付费','Payment'),'enum',$paid,true,['no'=>tx('免费','Free'),'yes'=>tx('付费','Paid')]); ?>
           <div class="field" data-visible-when="paid=yes" <?=$paid==='yes'?'':'hidden'?>>

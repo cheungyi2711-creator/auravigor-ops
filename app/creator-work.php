@@ -7,15 +7,21 @@ function creator_init(): void
     if ($ready) return;
     records_init();
     creator_init_collaborations();
-    // A fee is an agreement. Only a recorded method confirms an actual payment.
-    $hasMethod="SELECT 1 FROM pragma_table_info('op_creator_collaborations') WHERE name='payment_method'";
-    if (!rec_scalar($hasMethod)) {
+    $columns="SELECT name FROM pragma_table_info('op_creator_collaborations')";
+    $additions=[
+        'payment_method'=>"TEXT CHECK (payment_method IS NULL OR
+            (fee_cents IS NOT NULL AND payment_method IN ('paypal','wechat','alipay')))",
+        // Directory-linked deals must keep origin NULL under the original table constraint.
+        'legacy_origin'=>"TEXT CHECK (legacy_origin IS NULL OR
+            (creator_id IS NOT NULL AND legacy_origin IN ('foreign','domestic')))",
+    ];
+    if (array_diff(array_keys($additions),array_column(rec_all($columns),'name'))) {
         $db=db();
         $db->exec('BEGIN IMMEDIATE');
         try {
-            if (!rec_scalar($hasMethod)) {
-                $db->exec("ALTER TABLE op_creator_collaborations ADD COLUMN payment_method TEXT
-                    CHECK (payment_method IS NULL OR (fee_cents IS NOT NULL AND payment_method IN ('paypal','wechat','alipay')))");
+            $present=array_flip(array_column(rec_all($columns),'name'));
+            foreach (array_diff_key($additions,$present) as $column=>$definition) {
+                $db->exec("ALTER TABLE op_creator_collaborations ADD COLUMN $column $definition");
             }
             $db->exec('COMMIT');
         } catch (Throwable $error) {
@@ -429,9 +435,13 @@ function creator_save_followup(string $action,array $scope,array $account,bool $
         $method=$syncReimbursement?creator_payout_input($_POST,$fee,$old):null;
         $agreed=$hasLog && isset($_POST['agreed_videos'])
             ? creator_field('agreed_videos','positive',tx('约定视频数量','Agreed videos')) : $old['agreed_videos'];
+        $origin=$old['legacy_origin'];
+        if ($syncReimbursement && array_key_exists('origin',$_POST)) {
+            $origin=creator_field('origin','enum',tx('达人地区','Creator location'),false,creator_contact_origins())?:null;
+        }
         db()->prepare('UPDATE op_creator_collaborations SET creator_id=?,product_id=?,created_day=?,fee_cents=?,fee_currency=?,payment_method=?,shipped=?,
-            recovered_day=?,videos=?,agreed_videos=?,ver=ver+1 WHERE id=? AND account_id=?')
-            ->execute([$creatorId,$product,$createdDay,$fee,$currency,$method,$shipped,$recoveredDay,$videos,$agreed,$id,$accountId]);
+            recovered_day=?,videos=?,agreed_videos=?,legacy_origin=?,ver=ver+1 WHERE id=? AND account_id=?')
+            ->execute([$creatorId,$product,$createdDay,$fee,$currency,$method,$shipped,$recoveredDay,$videos,$agreed,$origin,$id,$accountId]);
         creator_replace_sample_products($id,$products);
         if ($syncReimbursement) reimbursement_sync_creator($id,$old);
     }

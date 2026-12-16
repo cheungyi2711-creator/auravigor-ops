@@ -464,6 +464,8 @@ function creator_followup_form(array $scope,array $account,array $row=[]): void
           <div class="field-grid">
             <?php creator_control('created_day',tx('合作登记日期','Collaboration date'),'date',creator_saved_value('created_day',$row,date('Y-m-d'))); ?>
             <?php creator_control('creator_id',tx('达人','Creator'),'account',creator_saved_value('creator_id',$row),true,$names); ?>
+            <?php if ($isTiktok) creator_control('origin',tx('达人地区','Creator location'),'enum',
+                $_POST['origin']??$row['legacy_origin']??'',false,[''=>tx('未指定','Unassigned')]+creator_contact_origins()); ?>
             <?php creator_control('paid',tx('是否付费','Payment'),'enum',$paid,true,
                 $isTiktok?['no'=>tx('免费','Free'),'yes'=>tx('付费','Paid')]:creator_payment_choices()); ?>
             <div class="field" data-visible-when="paid=yes" <?=$paid==='yes'?'':'hidden'?>>
