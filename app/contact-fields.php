@@ -217,8 +217,7 @@ function creator_deal_list(array $scope,int $root=0): void
                 $fee=$item['fee_cents']===null?tx('免费','Free'):creator_fee_totals([$item]);
                 $id=(int)$item['id']; ?>
               <tr>
-                <td><?=h($item['created_day'])?><small><?=h(tx('第 '.$item['deal_no'].' 次合作','Deal #'.$item['deal_no']))?></small>
-                  <?php if ($item['registered_at']): ?><small><?=tx('登记 ','Logged ')?><?=h(substr($item['registered_at'],0,16))?></small><?php endif; ?></td>
+                <td><?=h($item['created_day'])?><small><?=h(tx('第 '.$item['deal_no'].' 次合作','Deal #'.$item['deal_no']))?></small></td>
                 <td><?=h($item['product_name']??'—')?><small><?=h($item['product_id']?creator_shipment_choices()[$item['shipped']?'yes':'no']:'')?></small></td>
                 <td><?=h($fee)?><?php if ($item['fee_cents']!==null): ?>
                   <small><?=h($item['payment_method']===null?tx('未付款','Unpaid'):
