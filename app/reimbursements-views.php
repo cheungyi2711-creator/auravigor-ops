@@ -56,7 +56,7 @@ function reimbursement_amount_text(int $cents,string $currency): string
 
 function reimbursement_summary_view(array $totals,string $scopeLabel): void
 {
-    $currencies=['CNY'=>tx('人民币','CNY'),'USD'=>tx('美元','USD')];
+    $currencies=array_intersect_key(['CNY'=>tx('人民币','CNY'),'USD'=>tx('美元','USD')],$totals);
     ?>
     <?php if ($scopeLabel!==''): ?><p class="record-hint"><?=h(tx('汇总范围','Totals for').' · '.$scopeLabel)?></p><?php endif; ?>
     <div class="record-summary">
@@ -125,6 +125,14 @@ function reimbursement_list_view(array $filters,array $channels,array $shops): v
               <option value=""><?=tx('全部状态','All statuses')?></option>
               <?php foreach ($statuses as $status=>$label): ?>
                 <option value="<?=h($status)?>"<?=($filters['status']??null)===$status?' selected':''?>><?=h($label)?></option>
+              <?php endforeach; ?>
+            </select>
+          </label>
+          <label class="field"><?=tx('货币','Currency')?>
+            <select name="currency">
+              <option value=""><?=tx('全部货币','All currencies')?></option>
+              <?php foreach (reimbursement_currencies() as $code=>$label): ?>
+                <option value="<?=h($code)?>"<?=($filters['currency']??null)===$code?' selected':''?>><?=h($label)?></option>
               <?php endforeach; ?>
             </select>
           </label>
@@ -340,8 +348,9 @@ function reimbursement_form_view(array $query,array $channels,array $row=[]): vo
           </label>
           <label class="field"><?=tx('币种','Currency')?>
             <select name="currency" required>
-              <option value="CNY"<?=$values['currency']==='CNY'?' selected':''?>><?=tx('人民币（CNY）','Chinese yuan (CNY)')?></option>
-              <option value="USD"<?=$values['currency']==='USD'?' selected':''?>><?=tx('美元（USD）','US dollars (USD)')?></option>
+              <?php foreach (reimbursement_currencies() as $code=>$label): ?>
+                <option value="<?=h($code)?>"<?=$values['currency']===$code?' selected':''?>><?=h($label)?></option>
+              <?php endforeach; ?>
             </select>
           </label>
           <?php if ($edit): ?>

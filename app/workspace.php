@@ -63,7 +63,7 @@ function workspace_back_url(string $page, array $context): string
         default => isset($_GET['edit']) || isset($_GET['remove']) || ($_GET['mode'] ?? '') === 'new',
     };
     if ($detail) {
-        $filters = array_intersect_key($_GET, array_flip(['channel','account','warehouse','period','scope','pg','vp','day','date','month','status','product','source','legacy']));
+        $filters = array_intersect_key($_GET, array_flip(['channel','account','warehouse','period','scope','pg','vp','day','date','month','status','currency','product','source','legacy']));
         return rec_url($page, array_filter($filters, 'is_string'));
     }
     $parent = match ($page) {

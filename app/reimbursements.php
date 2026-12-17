@@ -73,11 +73,18 @@ function reimbursement_shops(): array
         WHERE c.code='tiktok' AND a.kind='shop' ORDER BY a.id"),'name','id');
 }
 
+function reimbursement_currencies(): array
+{
+    return ['CNY'=>tx('人民币（CNY）','Chinese yuan (CNY)'),'USD'=>tx('美元（USD）','US dollars (USD)')];
+}
+
 function reimbursement_scope(): array
 {
     $filters=[];
     $status=$_GET['status']??'';
     if (in_array($status,['pending','reimbursed'],true)) $filters['status']=$status;
+    $currency=$_GET['currency']??'';
+    if (is_string($currency) && isset(reimbursement_currencies()[$currency])) $filters['currency']=$currency;
     $channel=$_GET['channel']??'';
     if (is_string($channel) && ctype_digit($channel) && isset(reimbursement_channels()[(int)$channel])) {
         $filters['channel']=(int)$channel;
@@ -113,6 +120,10 @@ function reimbursement_where(array $filters,string $prefix=' WHERE '): array
     }
     if (isset($filters['status'])) {
         $conditions[]=$filters['status']==='reimbursed' ? 'reimbursed_day IS NOT NULL' : 'reimbursed_day IS NULL';
+    }
+    if (isset($filters['currency'])) {
+        $conditions[]='currency=?';
+        $params[]=$filters['currency'];
     }
     if (isset($filters['account'])) {
         $conditions[]='account_id=?';
@@ -158,7 +169,8 @@ function reimbursement_totals(array $filters=[]): array
 {
     reimbursement_init();
     $blank=['amount_cents'=>0,'count'=>0];
-    $totals=array_fill_keys(['CNY','USD'],['pending'=>$blank,'reimbursed'=>$blank]);
+    $currencies=isset($filters['currency']) ? [$filters['currency']] : array_keys(reimbursement_currencies());
+    $totals=array_fill_keys($currencies,['pending'=>$blank,'reimbursed'=>$blank]);
     unset($filters['status']);
     [$where,$params]=reimbursement_where($filters);
     $rows=rec_all("SELECT currency,reimbursed_day IS NOT NULL AS paid,
@@ -272,7 +284,7 @@ function reimbursement_fields(): array
     $category=reimbursement_input('category',tx('支出类型','Expense category'),'text');
     $title=reimbursement_input('title',tx('支出名称','Expense name'),'text');
     $amount=reimbursement_input('amount_cents',tx('金额','Amount'),'amount');
-    $currency=reimbursement_input('currency',tx('币种','Currency'),'enum',true,['CNY'=>true,'USD'=>true]);
+    $currency=reimbursement_input('currency',tx('币种','Currency'),'enum',true,reimbursement_currencies());
     return [$day,$channel,$category,$title,$amount,$currency];
 }
 
