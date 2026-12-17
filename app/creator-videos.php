@@ -264,8 +264,8 @@ function media_upload(string $page,array $scope): never
     $type=media_format($path,pathinfo($file['name'],PATHINFO_EXTENSION));
     $accepted=$type!==null && match($page) {
         'creator-videos','reference-videos'=>str_starts_with($type[0],'video/'),
-        'social-images','sticker-images'=>str_starts_with($type[0],'image/'),
-        'product-white-images','tiktok-product-images'=>str_starts_with($type[0],'image/') || $type[0]==='application/zip',
+        'social-images'=>str_starts_with($type[0],'image/'),
+        'product-white-images','tiktok-product-images','sticker-images'=>str_starts_with($type[0],'image/') || $type[0]==='application/zip',
         'briefs','script-files'=>!str_starts_with($type[0],'video/'),
         default=>media_previewable($type[0]),
     };
@@ -391,8 +391,8 @@ function media_upload_form(string $page,array $scope): void
 {
     [$heading,$accept,$formats]=match($page) {
         'creator-videos','reference-videos'=>[tx('上传文件','Upload file'),'.mp4,.webm,.mov','MP4、WebM、MOV'],
-        'social-images','sticker-images'=>[tx('上传图片','Upload image'),'.jpg,.jpeg,.png,.webp','JPG、PNG、WebP'],
-        'tiktok-product-images'=>[tx('上传图片或 ZIP','Upload an image or ZIP'),'.jpg,.jpeg,.png,.webp,.zip','JPG、PNG、WebP、ZIP'],
+        'social-images'=>[tx('上传图片','Upload image'),'.jpg,.jpeg,.png,.webp','JPG、PNG、WebP'],
+        'tiktok-product-images','sticker-images'=>[tx('上传图片或 ZIP','Upload an image or ZIP'),'.jpg,.jpeg,.png,.webp,.zip','JPG、PNG、WebP、ZIP'],
         'product-white-images'=>[tx('上传白底图或 ZIP','Upload a white-background image or ZIP'),'.jpg,.jpeg,.png,.webp,.zip','JPG、PNG、WebP、ZIP'],
         'briefs'=>[tx('上传 Brief','Upload brief'),'.zip,.pdf,.docx,.xlsx,.pptx,.txt,.jpg,.jpeg,.png,.webp','ZIP、PDF、DOCX、XLSX、PPTX、TXT、JPG、PNG、WebP'],
         'script-files'=>[tx('上传脚本文件','Upload script files'),'.zip,.pdf,.docx,.xlsx,.pptx,.txt,.jpg,.jpeg,.png,.webp','ZIP、PDF、DOCX、XLSX、PPTX、TXT、JPG、PNG、WebP'],
