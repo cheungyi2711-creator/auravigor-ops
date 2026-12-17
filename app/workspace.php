@@ -38,7 +38,7 @@ function workspace_channel_name(array $channel): string
 
 function workspace_media_page(string $page): bool
 {
-    return in_array($page,['creator-videos','reference-videos','owned-assets','ai-assets','briefs','script-files','social-images','product-white-images','tiktok-product-images'],true);
+    return in_array($page,['creator-videos','reference-videos','owned-assets','ai-assets','briefs','script-files','social-images','product-white-images','tiktok-product-images','sticker-images'],true);
 }
 
 function workspace_back_url(string $page, array $context): string
@@ -242,6 +242,7 @@ function workspace_materials_page(): void
     workspace_card('social-images',[],tx('社媒图片库','Social image library'),'social');
     workspace_card('product-white-images',[],tx('产品白底图','White-background product images'),'box');
     workspace_card('tiktok-product-images',[],tx('TikTok 商品主图素材库','TikTok product listing images'),'tiktok');
+    workspace_card('sticker-images',[],tx('贴图库','Sticker library'),'sticker');
     echo '</div></section>';
 }
 
