@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__.'/media-delivery.php';
+require_once __DIR__.'/media-chunks.php';
 
 const MEDIA_UPLOAD_LIMIT=64*1024*1024;
 const MEDIA_BATCH_LIMIT=20;
@@ -148,7 +149,7 @@ function media_compact_actions(string $page): bool
 
 function media_batch_megabytes(string $page): int
 {
-    return in_array($page,['product-white-images','tiktok-product-images'],true) ? 512 : 256;
+    return media_supports_chunks($page) || in_array($page,['product-white-images','tiktok-product-images'],true) ? 512 : 256;
 }
 
 function media_folder(bool $create=false): string
@@ -245,7 +246,7 @@ function media_safe_name(string $raw,string $ext): string
     return $clean.'.'.$ext;
 }
 
-function media_upload(string $page,array $scope): never
+function media_uploaded_file(): array
 {
     $file=$_FILES['media_file']??[];
     $error=$file['error']??UPLOAD_ERR_NO_FILE;
@@ -256,12 +257,39 @@ function media_upload(string $page,array $scope): never
         !is_string($file['tmp_name']??null) || !is_uploaded_file($file['tmp_name'])) {
         throw new DomainException(tx('请选择一个可上传的文件。','Choose a file to upload.'));
     }
+    return $file;
+}
+
+function media_upload_product(array $scope): int
+{
+    $product=rec_unsigned($_POST['product_id']??'');
+    if (!$product) throw new DomainException(tx('请选择商品。','Select a product.'));
+    if ($scope['product']!==null && $product!==$scope['product']) {
+        throw new DomainException(tx('请选择当前商品。','Select the current product.'));
+    }
+    return $product;
+}
+
+function media_upload(string $page,array $scope): never
+{
+    $file=media_uploaded_file();
     $path=$file['tmp_name'];
     $bytes=filesize($path);
     if ($bytes===false || $bytes===0 || $bytes>MEDIA_UPLOAD_LIMIT) {
         throw new DomainException(tx('文件须大于 0 且不超过 64 MB。','The file must be bigger than 0 and no larger than 64 MB.'));
     }
-    $type=media_format($path,pathinfo($file['name'],PATHINFO_EXTENSION));
+    $product=media_upload_product($scope);
+    media_store_file($page,$product,$path,$file['name'],$bytes);
+    $destination=$page==='script-files'
+        ? rec_url('scripts',['product'=>$product,'saved_media'=>'1'])
+        : rec_url($page,$scope['query']+['saved'=>'1']);
+    header('Location: '.$destination,true,303);
+    exit;
+}
+
+function media_store_file(string $page,int $product,string $path,string $name,int $bytes,bool $assembled=false): void
+{
+    $type=media_format($path,pathinfo($name,PATHINFO_EXTENSION));
     $accepted=$type!==null && match($page) {
         'creator-videos','reference-videos'=>str_starts_with($type[0],'video/') || $type[0]==='application/zip',
         'owned-assets','ai-assets'=>media_previewable($type[0]) || $type[0]==='application/zip',
@@ -272,13 +300,6 @@ function media_upload(string $page,array $scope): never
     };
     if (!$accepted) {
         throw new DomainException(tx('文件格式不受支持，或文件内容与后缀不一致。','The format is unsupported or the file does not match its extension.'));
-    }
-    $product=rec_unsigned($_POST['product_id']??'');
-    if (!$product) {
-        throw new DomainException(tx('请选择商品。','Select a product.'));
-    }
-    if ($scope['product']!==null && $product!==$scope['product']) {
-        throw new DomainException(tx('请选择当前商品。','Select the current product.'));
     }
     $db=db();
     $crc=hash_file('crc32b',$path);
@@ -291,12 +312,12 @@ function media_upload(string $page,array $scope): never
         if (!media_product_exists($product)) {
             throw new DomainException(tx('请选择有效的商品。','Select an available product.'));
         }
-        $moved=move_uploaded_file($path,$dest);
+        $moved=$assembled ? rename($path,$dest) : move_uploaded_file($path,$dest);
         if (!$moved) throw new DomainException(tx('上传文件未能保存。请稍后再试。','The upload could not be saved. Try again shortly.'));
         @chmod($dest,0600);
         $db->prepare('INSERT INTO op_media_files(library,media_product_id,disk_name,filename,content_type,bytes,crc,uploaded_at)
             VALUES (?,?,?,?,?,?,?,?)')->execute([
-                $page,$product,$disk,media_safe_name($file['name'],$type[1]),$type[0],$bytes,$crc,time(),
+                $page,$product,$disk,media_safe_name($name,$type[1]),$type[0],$bytes,$crc,time(),
             ]);
         $db->exec('COMMIT');
     } catch (Throwable $error) {
@@ -304,11 +325,6 @@ function media_upload(string $page,array $scope): never
         if ($moved) @unlink($dest);
         throw $error;
     }
-    $destination=$page==='script-files'
-        ? rec_url('scripts',['product'=>$product,'saved_media'=>'1'])
-        : rec_url($page,$scope['query']+['saved'=>'1']);
-    header('Location: '.$destination,true,303);
-    exit;
 }
 
 function media_find(string $page,array $scope,int $id): array
@@ -321,6 +337,7 @@ function media_find(string $page,array $scope,int $id): array
 function media_library_post(string $page): never
 {
     media_library_init();
+    if (($_POST['video_action']??null)==='chunk') media_chunk_post($page);
     $scope=media_scope();
     switch ($_POST['video_action']??null) {
         case 'upload':
@@ -403,11 +420,16 @@ function media_upload_form(string $page,array $scope): void
     $products=media_product_options();
     $selected=rec_unsigned($_POST['product_id']??$scope['product']??'');
     $actionQuery=media_compact_actions($page)?['mode'=>'new']:[];
+    $chunks=media_supports_chunks($page);
     ?>
     <section class="record-panel">
       <h2><?=h($heading)?></h2>
-      <p class="record-hint"><?=h($formats)?> · <?=tx('每个文件最大 64 MB','Up to 64 MB per file')?></p>
-      <form class="record-form" action="<?=h(rec_url($page,$actionQuery))?>" method="post" enctype="multipart/form-data" data-product-upload>
+      <p class="record-hint"><?=h($formats)?> · <?php if ($chunks): ?>
+        <?=tx('视频或 ZIP 最大 512 MB，大文件自动分片上传。','Videos or ZIP files up to 512 MB. Large files upload in parts.')?>
+        <?php if (!media_compact_actions($page)) echo tx('图片最大 64 MB。','Images up to 64 MB.'); ?>
+      <?php else: ?><?=tx('每个文件最大 64 MB','Up to 64 MB per file')?><?php endif; ?></p>
+      <form class="record-form" action="<?=h(rec_url($page,$actionQuery))?>" method="post" enctype="multipart/form-data" data-product-upload
+            <?php if ($chunks): ?>data-media-chunk="<?=media_chunk_bytes()?>" data-media-limit="<?=MEDIA_LARGE_LIMIT?>"<?php endif; ?>>
         <?=csrf_field()?>
         <input type="hidden" name="video_action" value="upload">
         <input type="hidden" name="MAX_FILE_SIZE" value="<?=MEDIA_UPLOAD_LIMIT?>">
@@ -428,8 +450,13 @@ function media_upload_form(string $page,array $scope): void
         <div class="row-actions">
           <button class="record-button" type="submit" disabled><?=tx('上传','Upload')?></button>
           <span class="muted" data-upload-hint><?=tx('请选择商品和文件后上传。','Select a product and a file to upload.')?></span>
+          <?php if ($chunks): ?>
+            <progress data-media-progress hidden aria-label="<?=tx('上传进度','Upload progress')?>"></progress>
+            <span role="status" data-media-status aria-live="polite"></span>
+          <?php endif; ?>
         </div>
       </form>
+      <?php if ($chunks): ?><script src="media-upload.js?v=1" defer></script><?php endif; ?>
     </section>
     <?php
 }
