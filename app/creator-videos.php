@@ -263,7 +263,8 @@ function media_upload(string $page,array $scope): never
     }
     $type=media_format($path,pathinfo($file['name'],PATHINFO_EXTENSION));
     $accepted=$type!==null && match($page) {
-        'creator-videos','reference-videos'=>str_starts_with($type[0],'video/'),
+        'creator-videos','reference-videos'=>str_starts_with($type[0],'video/') || $type[0]==='application/zip',
+        'owned-assets','ai-assets'=>media_previewable($type[0]) || $type[0]==='application/zip',
         'social-images'=>str_starts_with($type[0],'image/'),
         'product-white-images','tiktok-product-images','sticker-images'=>str_starts_with($type[0],'image/') || $type[0]==='application/zip',
         'briefs','script-files'=>!str_starts_with($type[0],'video/'),
@@ -390,7 +391,8 @@ function media_library_page(string $page): void
 function media_upload_form(string $page,array $scope): void
 {
     [$heading,$accept,$formats]=match($page) {
-        'creator-videos','reference-videos'=>[tx('上传文件','Upload file'),'.mp4,.webm,.mov','MP4、WebM、MOV'],
+        'creator-videos','reference-videos'=>[tx('上传视频或 ZIP','Upload a video or ZIP'),'.mp4,.webm,.mov,.zip','MP4、WebM、MOV、ZIP'],
+        'owned-assets','ai-assets'=>[tx('上传图片、视频或 ZIP','Upload an image, video or ZIP'),'.jpg,.jpeg,.png,.webp,.mp4,.webm,.mov,.zip','JPG、PNG、WebP、MP4、WebM、MOV、ZIP'],
         'social-images'=>[tx('上传图片','Upload image'),'.jpg,.jpeg,.png,.webp','JPG、PNG、WebP'],
         'tiktok-product-images','sticker-images'=>[tx('上传图片或 ZIP','Upload an image or ZIP'),'.jpg,.jpeg,.png,.webp,.zip','JPG、PNG、WebP、ZIP'],
         'product-white-images'=>[tx('上传白底图或 ZIP','Upload a white-background image or ZIP'),'.jpg,.jpeg,.png,.webp,.zip','JPG、PNG、WebP、ZIP'],
@@ -467,7 +469,7 @@ function media_list(string $page,array $scope): void
           <?=csrf_field()?>
           <?php if ($compact): ?>
           <div class="form-actions">
-            <?=rec_link($page,tx('上传文件','Upload file'),$query+['mode'=>'new'],'record-button')?>
+            <?=rec_link($page,tx('上传视频或 ZIP','Upload a video or ZIP'),$query+['mode'=>'new'],'record-button')?>
             <button class="record-button secondary" type="submit" name="video_action" value="single"<?=!$rows?' disabled':''?>><?=tx('单选下载','Download one')?></button>
             <button class="record-button secondary" type="submit" name="video_action" value="batch"<?=!$rows?' disabled':''?>><?=tx('批量下载','Batch download')?></button>
           </div>
